@@ -161,3 +161,26 @@ def test_expensive_demo_setup_does_not_skip_first_gesture(monkeypatch):
     assert instance.error is None
     assert frames[:2] == pytest.approx([0.0, 0.05])
     assert instance.event_counts["water_open"] == 1
+
+
+@pytest.mark.parametrize("gap", [False, True])
+def test_water_clap_after_a_missing_approach_requires_new_motion(gap):
+    # Reproduce the 56.1694 -> 57.2274 s gap in the 120 s synthetic trace.
+    # Do not infer the approach from a static contact after a long outage.
+    water = water_ball()
+    times = [i / 23 for i in range(23 * 6, 23 * 8)]
+    if gap:
+        times = [t for t in times if t < 6.1694 or t > 7.2274]
+        times = sorted([*times, 6.1694, 7.2274])
+    emitted = []
+    for i, t in enumerate(times):
+        _, events = water.update(sample(t, t + 50, i, "water")[1])
+        emitted.extend(event[0] for event in events)
+    assert emitted.count("water_close") == (0 if gap else 1)
+    if gap:
+        # A new observed approach is sufficient, with no application reset.
+        for i in range(46):
+            t = 6 + i / 23
+            _, events = water.update(sample(t, t + 52, 100 + i, "water")[1])
+            emitted.extend(event[0] for event in events)
+        assert emitted.count("water_close") == 1
