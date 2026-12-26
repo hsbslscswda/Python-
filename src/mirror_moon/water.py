@@ -80,6 +80,7 @@ class Water:
         self.has_orb = False
         self.owner = None
         self.fists = set()
+        self.release_required = set()
         self.fist_times = {}
         self.position, self.velocity = [0.0, 0.0, 2.0], [0.0] * 3
         self.radius = 0.075
@@ -175,6 +176,29 @@ class Water:
         norm = math.sqrt(aim_x * aim_x + aim_y * aim_y + aim_z * aim_z) or 1.0
         return (aim_x / norm, aim_y / norm, aim_z / norm)
 
+    def _observe_release(self, f, cooling):
+        # A clenched hand seen during cooldown must visibly relax before it
+        # can start a new gesture. Missing landmarks never count as release.
+        for arm in f.arms:
+            if not fresh(arm):
+                continue
+            if arm.shape == Shape.FIST and cooling:
+                self.release_required.add(arm.side)
+            elif arm.shape in (Shape.OPEN, Shape.PINCH) or (
+                arm.shape == Shape.OTHER and arm.openness is not None and arm.openness >= 0.35
+            ):
+                self.release_required.discard(arm.side)
+
+    def _summon_hint(self, t):
+        if t < self.reopen_cooldown:
+            return f"冷却中 · {self.reopen_cooldown - t:.1f} 秒后再握拳"
+        if self.fists:
+            remaining = max(self.fist_times[side] for side in self.fists) + 2.2 - t
+            return f"已识别握拳 · 请在 {max(0.0, remaining):.1f} 秒内摊开同一只手"
+        if self.release_required:
+            return "先松开发射时的拳头，再重新握拳、摊开"
+        return "任意一手握拳后摊开，召唤悬浮水球"
+
     def _launch_orb(self, a, center, scale, t, f=None):
         ref_f = f or self.last_frame
         direction = self._aim_direction(a, ref_f)
@@ -189,6 +213,7 @@ class Water:
         # A fresh FIST -> OPEN gesture is required to summon the next water orb.
         self.has_orb = False
         self.recall_at = float("inf")
+        self._observe_release(ref_f, cooling=True)
         self.grip_cooldown = t + 0.75
         self.reopen_cooldown = t + self.cfg.water_reopen_cooldown
         self.grip_far = False
@@ -216,7 +241,10 @@ class Water:
         for arm in f.arms:
             if fresh(arm):
                 self.hand_seen[arm.side] = t
+        if not self.has_orb:
+            self._observe_release(f, t < self.reopen_cooldown)
         if self.enabled and self.clap.update(f):
+            self._observe_release(f, cooling=True)
             self.enabled = False
             self.has_orb = False
             self.shots.clear()
@@ -236,6 +264,7 @@ class Water:
         if self.enabled and self.hold.ready(
             "lowered_close", both_arms_dropped_out(f), t, self.cfg.lowered_close_hold
         ):
+            self._observe_release(f, cooling=True)
             if self.has_orb:
                 center, scale = self.project(self.position, f)
                 lev_center = (center[0], center[1] - max(20.0, self.radius * scale * 1.25))
@@ -262,6 +291,7 @@ class Water:
                 is_summon_fist = (
                     fresh(a)
                     and not_lowered
+                    and a.side not in self.release_required
                     and a.shape == Shape.FIST
                     and (a.openness is None or a.openness < 0.28)
                 )
@@ -305,7 +335,7 @@ class Water:
                 state="OFF",
                 visibility=1.0 if splash_objs else 0.0,
                 objects=splash_objs,
-                hint="任意一手握拳后摊开，召唤悬浮水球；坐着也可以",
+                hint=self._summon_hint(t),
             ), events
         a, b = f.arm(self.owner), f.arm("right" if self.owner == "left" else "left")
         target = self.target(a, f) if fresh(a) else list(self.position)
@@ -572,7 +602,7 @@ class Water:
             hint=(
                 "水球悬浮掌心之上；双掌对称夹球可缩放；掌向前/侧身搭腕或握拳发射；拍掌或双臂垂下收起"
                 if held
-                else "水球已高速平飞发射；再次握拳后摊开可召唤新水球"
+                else self._summon_hint(t)
             ),
             quality="水球持续保留；大开合或暂时遮挡不会消失",
         ), events

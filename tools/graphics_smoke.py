@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtWidgets import QApplication
 
@@ -85,9 +85,18 @@ def main():
         if window.data.scene:
             view = window.data.scene.spell
             states[view.mode].add(view.state)
-            if view.mode == "blade" and window.data.slashes and not getattr(window, "blade_captured", False):
+            # Reading back the GL framebuffer may stall the input thread beyond
+            # the 350 ms motion guard. Capture only after observing both strokes.
+            if (
+                view.mode == "blade"
+                and any(event.kind == "double" for event in window.data.slashes)
+                and not getattr(window, "blade_captured", False)
+            ):
                 window.stage_image(args.output / "blade.png")
                 window.blade_captured = True
+            if view.mode == "mirror" and window.data.shatter and not getattr(window, "shards_captured", False):
+                window.shards_captured = True
+                QTimer.singleShot(120, lambda: window.stage_image(args.output / "mirror-shatter.png"))
 
     sampler = QTimer()
     sampler.timeout.connect(observe)
@@ -138,6 +147,17 @@ def main():
 
     QTimer.singleShot(500, lambda: resize(0))
 
+    def mirror_phase():
+        window.mode.setCurrentIndex(2)
+        # The scripted fast clap starts 10.5 s after entering mirror. Independent
+        # coarse timers scheduled 22/35 s in advance can cut this phase short.
+        QTimer.singleShot(4400, lambda: window.stage_image(args.output / "mirror-fold.png"))
+        deadline = QTimer(window)
+        deadline.setTimerType(Qt.TimerType.PreciseTimer)
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(finish)
+        deadline.start(13000)
+
     def fresh_motion_phase():
         window.showNormal()
         window.resize(1180, 820)
@@ -150,10 +170,7 @@ def main():
         QTimer.singleShot(9200, lambda: window.stage_image(args.output / "circle-lightning.png"))
         QTimer.singleShot(9500, lambda: window.element.setCurrentIndex(0))
         QTimer.singleShot(17000, lambda: window.mode.setCurrentIndex(1))
-        QTimer.singleShot(22000, lambda: window.mode.setCurrentIndex(2))
-        QTimer.singleShot(26400, lambda: window.stage_image(args.output / "mirror-fold.png"))
-        QTimer.singleShot(32900, lambda: window.stage_image(args.output / "mirror-shatter.png"))
-        QTimer.singleShot(35000, finish)
+        QTimer.singleShot(22000, mirror_phase)
 
     def finish():
         sampler.stop()
@@ -176,7 +193,10 @@ def main():
     assert "OVERDRIVE" in report["states"]["circle"]
     assert report["events"].get("slash", 0) > 0
     assert report["events"].get("shatter", 0) > 0
+    assert getattr(window, "shards_captured", False)
+    assert (args.output / "mirror-shatter.png").is_file()
     assert report["events"].get("double", 0) > 0
+    assert getattr(window, "blade_captured", False)
     assert [c["resize"] for c in checks] == list(range(10))
     if not args.compat:
         assert all(c.get("red_marker_correct", False) for c in checks)

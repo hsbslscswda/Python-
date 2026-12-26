@@ -41,6 +41,9 @@ class Recorder:
                 self.file.flush()
 
     def tracking(self, scene, timings, controls=None, suppressed=False):
+        # Do not recursively copy both landmark trees on every unrecorded frame.
+        if self.file is None:
+            return
         self.write(
             {
                 "type": "tracking",

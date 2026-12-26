@@ -1,12 +1,14 @@
-# 镜中取月 v0.4.4
+# 镜中取月 v0.4.6 · Windows 试用版
 
 基于 Mediapipe 相关功能模块制作的AR魔法交互程序。
 
-本轮保留冰魔法完整布局，加入侧身正对前胸与四层冰川色；水球双掌50/50平滑缩放、沿指向平飞和环腰音爆雾，发射后必须重新握拳再摊开召唤，取消自动回凝。详细判断见[审查回应](docs/GEMINI_REVIEW_RESPONSE.md)。
+本轮让手部和姿态模型同时处理同一帧。取消校准恢复原状态，切换输入清空旧画面。水球发射后，提示区显示冷却和摊手时限。发射时握着的拳头需要先松开，再重新握拳、摊开。
 
 ## 直接运行
 
-下载[Windows运行包](https://github.com/hsbslscswda/Python-/releases/download/v0.4.4/MirrorMoon-Windows-v0.4.4.zip)，完整解压后双击「启动摄像头.cmd」。无需安装Python；保留_internal。标题应为v0.4.4。C关闭摄像头，Esc重置，空格暂停，F11全屏。所有功能本机运行，不依赖LLM或网络服务。
+试用包完整解压后双击「启动摄像头.cmd」，窗口标题应为 v0.4.6。也可以双击「构造动作演示.cmd」离线预览，无需摄像头。
+
+旧版回退可下载[v0.4.4 Windows 运行包](https://github.com/hsbslscswda/Python-/releases/download/v0.4.4/MirrorMoon-Windows-v0.4.4.zip)，完整解压后双击「启动摄像头.cmd」。无需安装Python；保留_internal。旧版标题为 v0.4.4。C关闭摄像头，Esc重置，空格暂停，F11全屏。所有功能本机运行，不依赖LLM或网络服务。
 
 ## 坐着也能操作
 
@@ -22,6 +24,7 @@
 Python3.12 x64，依赖锁在requirements-lock.txt。准备环境后：
 
 ```powershell
+uv venv --python 3.12 .venv
 uv pip install --python .venv/Scripts/python.exe -r requirements-lock.txt
 uv pip install --python .venv/Scripts/python.exe -e . --no-deps
 .venv/Scripts/python.exe tools/prepare_models.py

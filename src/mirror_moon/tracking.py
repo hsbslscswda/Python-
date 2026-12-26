@@ -4,15 +4,22 @@ import hashlib
 import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from .features import FeatureExtractor
 from .features import classify as classify
 from .resources import root
 
 
+def _detect(task, image, ms):
+    started = time.perf_counter()
+    result = task.detect_for_video(image, ms)
+    return result, (time.perf_counter() - started) * 1000.0
+
+
 class Tracker:
     def __init__(self):
-        self.hands = self.pose = None
+        self.hands = self.pose = self.worker = None
         self.model_buffers = {}
         self.close_errors = []
         self.extractor = FeatureExtractor()
@@ -61,6 +68,7 @@ class Tracker:
                     num_poses=2,
                 )
             )
+            self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mirror-pose")
         except Exception:
             self.close()
             raise
@@ -72,19 +80,25 @@ class Tracker:
         self.last_ms = ms
         image = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb)
         started = time.perf_counter()
-        hands = self.hands.detect_for_video(image, ms)
-        hand_finished = time.perf_counter()
-        pose = self.pose.detect_for_video(image, ms)
-        pose_finished = time.perf_counter()
+        # Each task sees exactly one image per timestamp. Join this pair before
+        # extracting features or reading another frame; never queue future frames.
+        pending_pose = self.worker.submit(_detect, self.pose, image, ms)
+        hands, hand_ms = _detect(self.hands, image, ms)
+        pose, pose_ms = pending_pose.result()
         self.timings = {
-            "hand_ms": (hand_finished - started) * 1000.0,
-            "pose_ms": (pose_finished - hand_finished) * 1000.0,
+            "hand_ms": hand_ms,
+            "pose_ms": pose_ms,
+            "pair_ms": (time.perf_counter() - started) * 1000.0,
             "hand_timestamp_ms": ms,
             "pose_timestamp_ms": ms,
         }
         return self.extractor.extract(hands, pose, rgb.shape[1], rgb.shape[0], timestamp, frame_id)
 
     def close(self):
+        # Hand detection may have failed while the pose graph was still running.
+        if self.worker is not None:
+            self.worker.shutdown(wait=True)
+            self.worker = None
         # Attempt each native closer once. One failure must not leak the other task,
         # mask initialization errors, or make repeated GUI shutdown polls close twice.
         for name in ("hands", "pose"):
