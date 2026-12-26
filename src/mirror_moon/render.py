@@ -56,13 +56,17 @@ class RenderState:
         self.paint_stamps = deque(maxlen=1800)
         self.renderer_info = "兼容画质 · QPainter"
         self.recorder = None
-        self.anchor_filters = [OneEuro(1.6, 0.008) for _ in range(4)]
-        self.pose_filters = [OneEuro(1.4, 0.006) for _ in range(5)]
-        self.aim_filters = [OneEuro(1.1, 0.004) for _ in range(2)]
-        self.display_center = None
-        self.display_radius = None
-        self.display_angle = None
-        self.last_interp_t = None
+        self._reset_filters()
+
+    def reset_session(self):
+        self.scene = self.image = None
+        self.reset_effects()
+        self._reset_filters()
+        self.last_event_id = 0
+        self.last_frame_id = -1
+        self.paint_stamps.clear()
+        self.paint_times.clear()
+        self.data_ages.clear()
 
     def _reset_filters(self):
         self.anchor_filters = [OneEuro(1.6, 0.008) for _ in range(4)]
@@ -203,6 +207,11 @@ class GLStage(QOpenGLWidget):
         self.post_resources = []
         self.post_size = None
         self.setMinimumSize(640, 360)
+
+    def reset_preview(self):
+        # Source-local frame and shatter IDs start over on every reopen.
+        self.frame_id = self.frozen_id = -1
+        self.update()
 
     def initializeGL(self):
         try:
@@ -495,9 +504,12 @@ class PainterStage(QWidget):
         super().__init__(parent)
         self.data = data
         self.setMinimumSize(640, 360)
-        self.mesh_event = None
-        self.mesh = None
-        self.mirror_patch_key = None
+        self.reset_preview()
+
+    def reset_preview(self):
+        self.mesh_event = self.mesh = None
+        self.mirror_patch_key = self.mirror_patch = None
+        self.update()
 
     def paintEvent(self, event):
         started = time.perf_counter()

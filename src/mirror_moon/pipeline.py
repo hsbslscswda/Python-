@@ -61,6 +61,8 @@ class Pipeline:
         self.event_counts = Counter()
         self.shutdown_started = None
         self.worker_shutdown = {}
+        self.started_at = None
+        self.first_result_seconds = None
         self.error = None
 
     def set_controls(self, **kwargs):
@@ -70,6 +72,7 @@ class Pipeline:
     def start(self):
         if self.threads:
             return
+        self.started_at = time.perf_counter()
         targets = [self._demo] if self.demo else [self._capture, self._infer]
         self.threads = [Thread(target=t, name=t.__name__, daemon=True) for t in targets]
         for thread in self.threads:
@@ -177,7 +180,7 @@ class Pipeline:
         try:
             from .tracking import Tracker
 
-            self.status = "正在加载本地模型"
+            self.status = "正在加载本地模型，首次运行需准备字体缓存，请稍候"
             tracker = Tracker()
             self.models_ready.set()
             version = 0
@@ -188,6 +191,8 @@ class Pipeline:
                 version = next_version
                 started = time.perf_counter()
                 features = tracker.process(frame.rgb, frame.captured, frame.frame_id)
+                if self.stop_event.is_set():
+                    break
                 if features is None:
                     continue
                 view = self._business(features, frame.rgb)
@@ -204,8 +209,11 @@ class Pipeline:
                     self.recorder.tracking(
                         scene, tracker.timings, self.last_processed_controls, self.input_suppressed
                     )
+                if self.first_result_seconds is None:
+                    self.first_result_seconds = completed - self.started_at
                 self.scenes.publish(scene)
-                self.status = "运行中"
+                if not self.stop_event.is_set():
+                    self.status = "运行中"
         except Exception as exc:
             logging.getLogger(__name__).exception("Inference failed")
             self.error = str(exc)
@@ -217,11 +225,14 @@ class Pipeline:
             self.worker_shutdown["inference"] = time.perf_counter()
 
     def _demo(self):
-        from .demo import sample
+        from .demo import background, sample
 
-        start, frame_id = time.perf_counter(), 0
-        mode_epoch, previous_mode = start, None
         try:
+            # Allocation of the 720p grid can take longer than the first gesture.
+            # Warm it before starting the script, keeping real timestamps intact.
+            background()
+            start, frame_id = time.perf_counter(), 0
+            mode_epoch, previous_mode = start, None
             while not self.stop_event.is_set():
                 now = time.perf_counter()
                 with self.control_lock:
@@ -238,5 +249,6 @@ class Pipeline:
                 self.status = "构造动作演示 · 非真人识别"
                 self.stop_event.wait(1.0 / 30)
         except Exception as exc:
+            self.error = str(exc)
             self.status = f"演示停止：{exc}"
             self.stop_event.set()

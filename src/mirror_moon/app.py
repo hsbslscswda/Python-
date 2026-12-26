@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import os
 import sys
 import time
 from collections import deque
@@ -141,20 +142,23 @@ class Window(QMainWindow):
         self.source.setAccessibleName("摄像头选择")
         source_row.addWidget(self.source)
 
-        self.start_button = QPushButton("打开摄像头")
+        self.start_button = QPushButton("开始演示" if args.demo else "打开摄像头")
         self.start_button.setObjectName("primary")
         self.start_button.clicked.connect(self.start_clicked)
         source_row.addWidget(self.start_button)
 
-        self.stop_button = QPushButton("关闭摄像头 C")
+        self.stop_button = QPushButton("停止演示 C" if args.demo else "关闭摄像头 C")
         self.stop_button.clicked.connect(self.stop_preview)
         source_row.addWidget(self.stop_button)
 
         video_button = QPushButton("打开视频回放")
+        self.source.setEnabled(not args.demo)
+        video_button.setEnabled(not args.demo)
         video_button.clicked.connect(self.open_video)
         source_row.addWidget(video_button)
 
         self.pause_button = QPushButton("暂停")
+        self.pause_button.setEnabled(False)
         self.pause_button.clicked.connect(self.pause_clicked)
         source_row.addWidget(self.pause_button)
 
@@ -208,6 +212,7 @@ class Window(QMainWindow):
         footer.addWidget(self.status, 1)
 
         self.calibrate_button = QPushButton("20秒校准")
+        self.calibrate_button.setEnabled(False)
         self.calibrate_button.clicked.connect(self.begin_calibration)
         footer.addWidget(self.calibrate_button)
 
@@ -256,6 +261,7 @@ class Window(QMainWindow):
 
         mute = QCheckBox("静音")
         mute.toggled.connect(lambda v: setattr(self.audio, "muted", v))
+        mute.setChecked(getattr(args, "smoke_hidden", False))
         settings.addWidget(mute)
 
         debug = QCheckBox("诊断")
@@ -263,6 +269,7 @@ class Window(QMainWindow):
         settings.addWidget(debug)
 
         self.record_button = QPushButton("记录日志")
+        self.record_button.setEnabled(not args.demo)
         self.record_button.clicked.connect(self.record_clicked)
         settings.addWidget(self.record_button)
 
@@ -276,7 +283,8 @@ class Window(QMainWindow):
         settings.addWidget(guide_check)
 
         settings.addStretch()
-        settings.addWidget(QLabel("Esc 重置 · 空格 暂停 · C 关闭摄像头"))
+        stop_action = "停止演示" if args.demo else "关闭摄像头"
+        settings.addWidget(QLabel(f"Esc 重置 · 空格 暂停 · C {stop_action}"))
         pedestal_layout.addLayout(settings)
         layout.addWidget(pedestal_frame)
 
@@ -311,7 +319,11 @@ class Window(QMainWindow):
 
     def schedule_cli_timers(self):
         if self.args.quit_after:
-            QTimer.singleShot(round(self.args.quit_after * 1000), self.close)
+            self.quit_timer = QTimer(self)
+            self.quit_timer.setSingleShot(True)
+            self.quit_timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self.quit_timer.timeout.connect(self.close)
+            self.quit_timer.start(round(self.args.quit_after * 1000))
         if self.args.screenshot_after and self.args.screenshot:
             QTimer.singleShot(
                 round(self.args.screenshot_after * 1000), lambda: self.stage_image(self.args.screenshot)
@@ -343,7 +355,7 @@ class Window(QMainWindow):
             self.start_pipeline(self.source.currentData(), auto=False)
 
     def start_clicked(self):
-        if self.stopping_preview:
+        if self.stopping_preview or self.calibration:
             return
         if self.pipeline and not self.pipeline.stop_event.is_set():
             self.paused = False
@@ -358,11 +370,10 @@ class Window(QMainWindow):
         if not self.pipeline or self.stopping_preview:
             return
         self.stopping_preview = True
-        self.audio.stop()
-        self.data.reset_effects()
+        self._clear_preview()
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(False)
-        self.status.setText("正在关闭摄像头…")
+        self.status.setText("正在停止预览…")
         self.poll_preview_stop()
 
     def poll_preview_stop(self):
@@ -372,33 +383,44 @@ class Window(QMainWindow):
             QTimer.singleShot(100, self.poll_preview_stop)
             return
         self.pipeline = None
-        self.data.scene = None
         self.stopping_preview = False
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(True)
-        self.start_button.setText("打开摄像头")
-        self.status.setText("摄像头已关闭；点击打开摄像头重新开启")
-        self.hint.setText("摄像头已关闭")
+        self.start_button.setText("开始演示" if self.args.demo else "打开摄像头")
+        self.status.setText("预览已关闭")
+        self.source_label.setText("预览已关闭")
+        self.hint.setText("演示已停止" if self.args.demo else "摄像头已关闭")
 
-    def start_pipeline(self, source, auto=False):
-        if self.stopping_preview:
-            return
-        if self.pipeline:
-            if not self.pipeline.close():
-                QMessageBox.warning(self, "设备仍在退出", self.pipeline.status)
-                return
-        self.data.reset_effects()
-        self.data.last_event_id = 0
+    def _clear_preview(self):
+        self._finish_calibration()
+        self.audio.stop()
+        self.data.reset_session()
+        self.effect_notice_until = 0.0
         self.audio.last_id = 0
-        self.stage.frame_id = -1
-        self.data.last_frame_id = -1
+        self.stage.reset_preview()
+        self.strength.setValue(0)
+        self.strength.setFormat("施法强度 0%")
+        self.strength.setStyleSheet("")
+        self.pause_button.setEnabled(False)
+        self.calibrate_button.setEnabled(False)
+        self.pause_button.setText("暂停")
         self.scene_version = 0
         self.inference_times.clear()
         self.inference_stamps.clear()
         self.valid_pose_stamps.clear()
         self.seen_states.clear()
+
+    def start_pipeline(self, source, auto=False):
+        if self.stopping_preview:
+            return
+        if self.pipeline and not self.pipeline.close():
+            QMessageBox.warning(self, "设备仍在退出", self.pipeline.status)
+            return
+        self._clear_preview()
+        self.hint.setText("正在准备画面…")
         self.pipeline = Pipeline(source, self.args.demo, self.recorder)
         self.paused = not auto
+        self.pause_button.setText("继续" if self.paused else "暂停")
         self.pipeline.set_controls(
             mode=self.mode.currentData(),
             paused=self.paused,
@@ -431,7 +453,8 @@ class Window(QMainWindow):
         elif self.args.demo:
             self.hint.setText("构造动作不是真人验证；请先使用摄像头或本机视频")
         else:
-            target = user_dir() / "diagnostics" / (time.strftime("G0_%Y%m%d_%H%M%S") + ".jsonl")
+            name = time.strftime("G0_%Y%m%d_%H%M%S") + f"_{time.time_ns() % 1_000_000_000:09d}"
+            target = user_dir() / "diagnostics" / (name + ".jsonl")
             self.recorder.start(target)
             self.last_record_path = target
             self.record_button.setText("停止记录")
@@ -442,6 +465,8 @@ class Window(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
     def mode_changed(self):
+        self._finish_calibration()
+        self.effect_notice_until = 0.0
         self.guide.mode = self.mode.currentData()
         self.guide.started = time.perf_counter()
         self.data.reset_effects()
@@ -449,23 +474,30 @@ class Window(QMainWindow):
         self.element.setEnabled(False)
         self.element.setVisible(False)
         if self.pipeline:
-            self.pipeline.set_controls(mode=self.mode.currentData())
+            self.pipeline.set_controls(mode=self.mode.currentData(), paused=self.paused)
 
-    def cancel(self):
+    def _finish_calibration(self):
         self.calibration = None
         self.calibrate_button.setText("20秒校准")
+        self.calibration_side.setEnabled(True)
+        self.start_button.setEnabled(not self.stopping_preview)
+
+    def cancel(self):
+        self._finish_calibration()
+        self.effect_notice_until = 0.0
         self.reset_id += 1
         self.data.reset_effects()
         self.audio.stop()
         if self.pipeline:
-            self.pipeline.set_controls(reset_id=self.reset_id)
+            self.pipeline.set_controls(reset_id=self.reset_id, paused=self.paused)
 
     def pause_clicked(self):
-        if not self.pipeline or self.pipeline.error or self.pipeline.stop_event.is_set():
+        if self.calibration or not self.pipeline or self.pipeline.error or self.pipeline.stop_event.is_set():
             return
         self.paused = not self.paused
         self.data.reset_effects()
-        self.pause_button.setText("解除凝滞" if self.paused else "暂停")
+        self.pause_button.setText("继续" if self.paused else "暂停")
+        self.start_button.setText("开始施法" if self.paused else "运行中")
         if self.pipeline:
             self.pipeline.set_controls(paused=self.paused)
 
@@ -473,6 +505,9 @@ class Window(QMainWindow):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
 
     def begin_calibration(self):
+        if self.calibration:
+            self.cancel()
+            return
         if (
             not self.pipeline
             or self.pipeline.error
@@ -489,6 +524,9 @@ class Window(QMainWindow):
             "bent": [],
             "extended": [],
         }
+        self.start_button.setEnabled(False)
+        self.pause_button.setEnabled(False)
+        self.calibration_side.setEnabled(False)
         self.pipeline.set_controls(paused=True)
         self.calibrate_button.setText("Esc 取消校准")
 
@@ -535,8 +573,10 @@ class Window(QMainWindow):
                 self.hint.setText(f"✦ {side_name}臂校准已保存")
             else:
                 self.hint.setText("弯伸样本不足，保留原校准；可调整坐姿后重试")
-            self.calibration = None
-            self.calibrate_button.setText("20秒校准")
+            self.effect_notice = self.hint.text()
+            self.effect_notice_until = now + 3.0
+            self._finish_calibration()
+            self.pause_button.setText("继续")
             self.paused = True
             self.start_button.setText("开始施法")
 
@@ -548,7 +588,7 @@ class Window(QMainWindow):
         new_scene = False
         if self.pipeline:
             version, scene = self.pipeline.scenes.read()
-            if scene and version != self.scene_version:
+            if scene and version != self.scene_version and not self.pipeline.stop_event.is_set():
                 self.scene_version = version
                 self.data.accept(scene)
                 self.inference_times.append(scene.inference_ms)
@@ -557,7 +597,7 @@ class Window(QMainWindow):
                 if scene.features.valid:
                     self.valid_pose_stamps.append(scene.completed)
                 new_scene = True
-                self.hint.setText("预览中：确认画面后点击开始施法" if self.paused else scene.spell.hint)
+                self.hint.setText("已暂停，按空格继续或点击开始施法" if self.paused else scene.spell.hint)
                 self.strength.setValue(round(scene.spell.intensity * 100))
                 self.strength.setFormat(
                     f"施法强度 {round(scene.spell.intensity * 100)}%"
@@ -586,7 +626,10 @@ class Window(QMainWindow):
             if now < self.effect_notice_until:
                 self.hint.setText(self.effect_notice)
             age = now - self.data.scene.frame.captured if self.data.scene else 100.0
-            if self.data.scene and age < 0.4 and not self.pipeline.stop_event.is_set() and not self.paused:
+            if (
+                self.data.scene and age < 0.4 and not self.pipeline.stop_event.is_set()
+                and not self.paused and not self.calibration
+            ):
                 self.audio.update(self.data.scene.spell.intensity)
             else:
                 self.audio.update(0.0)
@@ -604,8 +647,19 @@ class Window(QMainWindow):
                 self.start_button.setText("重试摄像头")
                 self.source_label.setText("摄像头/识别未就绪")
             ready = self.pipeline.error is None and not self.pipeline.stop_event.is_set()
-            self.pause_button.setEnabled(ready)
-            self.calibrate_button.setEnabled(ready and self.mode.currentData() == "circle")
+            if not ready and not self.pipeline.error:
+                self.start_button.setText("重新开始")
+                self.effect_notice_until = 0.0
+                self.hint.setText(status)
+            if not ready and self.calibration:
+                self._finish_calibration()
+            if not ready and self.data.scene and isinstance(self.pipeline.source, int) and not self.args.demo:
+                self._clear_preview()
+            self.pause_button.setEnabled(ready and not self.calibration)
+            self.calibrate_button.setEnabled(
+                ready and not self.args.demo and self.data.scene is not None
+                and self.mode.currentData() == "circle"
+            )
             if self.data.scene:
                 status = f"{self.data.scene.features.reason or self.data.scene.spell.quality}    {status}"
             if self.audio.error():
@@ -634,6 +688,8 @@ class Window(QMainWindow):
         stamps = list(self.inference_stamps)
         metrics.update(
             {
+                "app_version": __version__,
+                "first_model_result_seconds": self.pipeline.first_result_seconds if self.pipeline else None,
                 "tracking_hz": round((len(stamps) - 1) / (stamps[-1] - stamps[0]), 2)
                 if len(stamps) > 1
                 else 0.0,
@@ -865,7 +921,17 @@ def main():
     parser.add_argument("--metrics")
     parser.add_argument("--screenshot")
     parser.add_argument("--screenshot-after", type=float)
+    parser.add_argument("--smoke-hidden", action="store_true", help="静音窗口外测试，限定时演示或视频")
     args = parser.parse_args()
+    if args.smoke_hidden and not (
+        (args.demo or args.video) and args.quit_after and 0 < args.quit_after <= 86400 and args.metrics
+    ):
+        parser.error("--smoke-hidden 需要 --demo 或 --video，以及 --metrics 和有效的 --quit-after")
+    if getattr(sys, "frozen", False):
+        # The Windows onedir bundle has a stable font location. MediaPipe imports
+        # pyplot indirectly; PyInstaller defaults to rebuilding its cache per run.
+        os.environ["MPLCONFIGDIR"] = str(user_dir() / "matplotlib")
+        os.environ["MPLBACKEND"] = "Agg"
     logging.basicConfig(
         filename=user_dir() / "app.log",
         level=logging.INFO,
@@ -885,6 +951,8 @@ def main():
     app.setApplicationName("MirrorMoon")
     app.setStyleSheet(STYLE)
     window = Window(args)
+    if args.smoke_hidden:
+        window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.show()
     result = app.exec()
     qInstallMessageHandler(previous_handler)
