@@ -171,6 +171,7 @@ class Pipeline:
                         "points": event.points,
                         "strength": event.strength,
                         "folded": event.folded,
+                        "fold_progress": event.fold_progress,
                         "body_scale": event.body_scale,
                     }
                 )
@@ -191,6 +192,9 @@ class Pipeline:
                     continue
                 version = next_version
                 started = time.perf_counter()
+                tracker.extractor.ice_caster = (
+                    self.engine.circle.caster if self.engine.mode == self.controls.mode == "circle" else None
+                )
                 features = tracker.process(frame.rgb, frame.captured, frame.frame_id)
                 if self.stop_event.is_set():
                     break

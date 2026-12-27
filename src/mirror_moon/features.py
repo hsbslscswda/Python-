@@ -73,6 +73,7 @@ class FeatureExtractor:
         self.visual_hands = ()
         self.pose_anchor = None
         self.arm_offsets = {}
+        self.ice_caster = None
 
     def extract(self, hands, pose, width, height, timestamp, frame_id):
         if self.last_t is not None and (timestamp - self.last_t > 0.5 or timestamp < self.last_t):
@@ -215,8 +216,28 @@ class FeatureExtractor:
             q = 0.0 if collapsed else confidence(wrist)
             prior = self.previous.get(side)
             age = timestamp - self.last_seen.get(side, -99.0)
+            # Only an already summoned circle has a known casting side. A
+            # foreshortened arm can lose its pose wrist behind a visible palm.
+            # Prefer a matched opposite wrist over this fallback. Never assign
+            # a silhouette by itself, a duplicate hand or another person's hand.
+            shoulder = wrist - 4
+            other = 31 - wrist
+            close = distance(hand[0], xy(shoulder)) / scale
+            aligned = (
+                self.ice_caster == side
+                and body
+                and len(sets) == 1
+                and reliable(shoulder, 0.40)
+                and close < 0.82
+                and hand[0][1] < chest[1] + scale * 0.50
+                and not (reliable(other, 0.45) and distance(hand[0], xy(other)) < 0.22 * scale)
+                and (q < 0.40 or distance(hand[0], xy(wrist)) > 0.68 * scale)
+                and (close < 0.56 or (prior and age < 0.35 and distance(hand[0], prior[0]) < 0.42 * scale))
+            )
             if collapsed:
                 geometric = 0.12 if label(index)[0] == side else 1.35
+            elif aligned:
+                geometric = 0.28 + close * 0.33
             elif q >= 0.35:
                 geometric = distance(hand[0], xy(wrist)) / scale * (0.55 + 0.45 * q)
             elif prior and age < 0.35:
@@ -335,6 +356,20 @@ class FeatureExtractor:
                 ):
                     angle = angle3(*coordinates)
                     self.bones[side] = tuple(0.92 * a + 0.08 * b for a, b in zip(previous, lengths))
+            forward = None
+            if (
+                world
+                and hand
+                and body
+                and reliable(shoulder, 0.40)
+                and reliable(wrist, 0.35)
+                and distance(hand[0], xy(wrist)) < 0.33 * scale
+            ):
+                # Dimensionless displacement within the pose model only.
+                span = math.dist(*[tuple(getattr(world[i], k) for k in ("x", "y", "z")) for i in (11, 12)])
+                dz = world[shoulder].z - world[wrist].z
+                if 0.15 < span < 0.85 and math.isfinite(dz) and abs(dz) < 2.3 * span:
+                    forward = dz / span
             result.append(
                 replace(
                     Arm(
@@ -355,6 +390,9 @@ class FeatureExtractor:
                     ),
                     **palm_geometry(hand, local_world, side),
                     upper_valid=upper_valid,
+                    shoulder_confidence=confidence(shoulder),
+                    elbow_confidence=confidence(elbow),
+                    forward_reach=forward,
                 )
             )
         yaw = None

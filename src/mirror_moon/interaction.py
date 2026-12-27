@@ -10,10 +10,12 @@ from .geometry import (
     Hold,
     arm_lowered,
     blade_combo,
-    both_arms_dropped_out,
     distance,
     fitted_velocity,
+    mirror_arms_resting,
+    mirror_endpoint,
     recent_samples,
+    smoothstep,
 )
 from .star_ring import Circle
 from .water import Water
@@ -205,14 +207,18 @@ class Mirror:
         self.open_angle = 0.0
         self.closing_peaks = []
         self.frozen_folded = False
+        self.fold_progress = 0.0
+        self.dismissed = False
 
     def transition(self, state, t):
         self.state, self.entered = state, t
+        self.dismissed = False
+        if state == "IDLE":
+            self.fold_progress = 0.0
         self.hold.clear()
 
     def update(self, f):
         t, events = f.timestamp, []
-        left, right = f.arms
         visible = all(a.hand_valid and a.shape_age <= 0.18 for a in f.arms)
         for i, arm in enumerate(f.arms):
             if arm.hand_valid:
@@ -223,8 +229,10 @@ class Mirror:
             if self.state in ("OPENING", "MANIPULATING", "FOLDING")
             else self.cfg.mirror_geometry_bridge
         )
+        if self.state == "FOLDING":
+            self.fold_progress = smoothstep((t - self.entered) / 0.54)
         active_mirror = self.state in ("OPENING", "MANIPULATING", "FOLDING")
-        dropped_down = both_arms_dropped_out(f)
+        dropped_down = mirror_arms_resting(f)
         geometry_ok = not dropped_down and all(
             a.hand_valid
             or (
@@ -233,7 +241,7 @@ class Mirror:
             )
             for i, a in enumerate(f.arms)
         )
-        good = prepared if self.state == "IDLE" else geometry_ok
+        good = (prepared and not dropped_down) if self.state == "IDLE" else geometry_ok
         dt = max(0.0, t - self.last_t) if self.last_t else 0.0
         if dt > self.cfg.max_gap:
             self.history.clear()
@@ -246,9 +254,10 @@ class Mirror:
                 and all(not arm_lowered(a, f) and t - self.hand_seen[i] <= 0.65 for i, a in enumerate(f.arms))
             ):
                 self.last_good = t
-            d = distance(left.wrist, right.wrist) / f.scale
-            mid = ((left.wrist[0] + right.wrist[0]) / 2, (left.wrist[1] + right.wrist[1]) / 2)
-            raw_angle = math.atan2(right.wrist[1] - left.wrist[1], right.wrist[0] - left.wrist[0])
+            a, b = (mirror_endpoint(arm, f.scale) for arm in f.arms)
+            d = distance(a, b) / f.scale
+            mid = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            raw_angle = math.atan2(b[1] - a[1], b[0] - a[0])
             # Unwrap the unoriented hand axis; an identity flip must not spin the mirror 180°,
             # and apply velocity-adaptive damping so stationary wrists never jitter the mirror angle.
             if d > 0.25:
@@ -350,7 +359,7 @@ class Mirror:
             if self.state not in ("CLOSING", "SHATTER"):
                 near_border = any(
                     w[0] < 42.0 or w[0] > f.width - 42.0 or w[1] < 42.0 or w[1] > f.height - 42.0
-                    for w in (left.wrist, right.wrist)
+                    for w in (a, b)
                 )
                 target_size = max(0.14, d * 0.55) * f.scale
                 pos_err = distance(mid, self.center) / max(1.0, f.scale) if self.size else 1.0
@@ -370,23 +379,26 @@ class Mirror:
             self.close_candidate = None
             self.closing_peaks.clear()
             self.hold.ready("slow_close", False, t, self.cfg.mirror_close_hold)
-            # Close automatically when BOTH hands are lowered downward out of frame (not wide-span casting).
+            # A confirmed rest removes the whole mirror on this frame, without a shatter or fade.
             if lowered_close:
                 self.transition("CLOSING", t)
+                self.dismissed = True
                 self.require_release = True
+        if self.state == "CLOSING" and lowered_close:
+            self.dismissed = True
         if (not good and any(a.hand_valid and a.shape != Shape.OPEN for a in f.arms)) or all(
             arm_lowered(a, f) for a in f.arms
         ):
             self.require_release = False
-        if self.state in ("CLOSING", "SHATTER") and t - self.entered > 0.8:
+        if self.state in ("CLOSING", "SHATTER") and t - self.entered > (0.12 if self.dismissed else 0.8):
+            self.require_release = not self.dismissed
             self.transition("IDLE", t)
             self.hold.clear()
             self.fold_anchor = None
-            self.require_release = True
             self.previous_angle = None
         self.visibility = 0.0 if self.state in ("IDLE", "SHATTER") else 1.0
         if self.state == "CLOSING":
-            self.visibility = max(0.0, 1.0 - (t - self.entered) / 0.5)
+            self.visibility = 0.0 if self.dismissed else max(0.0, 1.0 - (t - self.entered) / 0.5)
         if self.state == "OPENING":
             self.visibility = min(1.0, (t - self.opened) / 0.35)
         hints = {
@@ -394,9 +406,9 @@ class Mirror:
             "SEED": "魔镜裂隙已现：向两侧拉开双手展开镜界",
             "OPENING": "太虚魔镜展开",
             "MANIPULATING": "慢合或双臂垂下自动收镜，快合碎镜；一上一下/一左一右大开合出画仍保持",
-            "FOLDING": "太虚折镜（星芒花窗）；慢合或双臂垂下收镜，向内快合碎镜",
+            "FOLDING": "月相折镜 · 慢合或双臂垂下收镜，向内快合碎镜",
             "SHATTER": "镜界碎裂定格，放松双手后重新开始",
-            "CLOSING": "镜界收拢消散中",
+            "CLOSING": "双臂放下，已收镜" if self.dismissed else "镜界收拢消散中",
         }
         return SpellView(
             "mirror",
@@ -405,9 +417,10 @@ class Mirror:
             center=self.center,
             radius=self.size,
             mirror_angle=self.angle,
-            folded=self.state == "FOLDING",
+            folded=self.state == "FOLDING" or (self.state == "CLOSING" and self.fold_progress > 0),
+            fold_progress=self.fold_progress,
             hint=hints[self.state],
-            quality="按手部/手臂控制" if good else "大开合/遮挡保持；双臂自然垂下则自动收镜",
+            quality="双臂放下" if dropped_down else "按手部/手臂控制" if good else "展开出画或遮挡时保持镜界",
         ), events
 
 
@@ -488,6 +501,7 @@ class Engine:
                     self.event_id * 7919,
                     folded=self.mirror.frozen_folded if kind == "shatter" else False,
                     body_scale=features.scale,
+                    fold_progress=self.mirror.fold_progress if kind == "shatter" else 1.0,
                 )
             )
         return self.view, tuple(events)

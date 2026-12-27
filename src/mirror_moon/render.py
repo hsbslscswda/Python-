@@ -193,7 +193,15 @@ class RenderState:
                 center, (radius, angle) = e.points[:2]
                 self.shatter = replace(
                     e,
-                    image=mirror_texture(e.image, center, radius, angle, e.folded, e.body_scale, e.timestamp),
+                    image=mirror_texture(
+                        e.image,
+                        center,
+                        radius,
+                        angle,
+                        e.fold_progress if e.folded else 0.0,
+                        e.body_scale,
+                        e.timestamp,
+                    ),
                 )
 
     def record(self, started):
@@ -345,7 +353,11 @@ class GLStage(QOpenGLWidget):
                 needs_matte = (spell.mode in ("circle", "mirror") and spell.visibility > 0.01) or bool(
                     spell.objects
                 )
-                matte = hand_matte(rgb, scene.visual_hands) if needs_matte else None
+                matte = (
+                    hand_matte(rgb, scene.visual_hands, soften_cuffs=spell.mode in ("circle", "mirror"))
+                    if needs_matte
+                    else None
+                )
                 self.has_hands = matte is not None
                 if self.has_hands:
                     dims = (matte.shape[1], matte.shape[0])
@@ -374,7 +386,7 @@ class GLStage(QOpenGLWidget):
                 "mode": {"circle": 0, "blade": 1, "mirror": 2, "water": 3, "fire": 4}[spell.mode],
                 "mirrored": int(d.mirrored),
                 "lightning": int(d.element == "lightning"),
-                "folded": int(spell.folded),
+                "folded": spell.fold_progress if spell.folded else 0.0,
                 "effect_gain": d.gain,
                 "quality": d.quality,
                 "body_yaw": f.body_yaw or 0.0,
@@ -576,6 +588,9 @@ class PainterStage(QWidget):
             p.setBrush(QColor(0, 0, 0, 0))
             if view.mode == "circle" and view.visibility:
                 radius = min(view.radius, d.scene.features.height * 0.46)
+                p.setPen(QPen(QColor(10, 36, 77, round(170 * view.visibility)), radius * 0.20))
+                p.drawEllipse(QPointF(*view.center), radius * 0.90, radius * 0.90)
+                p.setPen(QPen(color, 3.5))
                 for ratio in (1.0, 0.92, 0.80, 0.57):
                     r = radius * ratio
                     p.drawEllipse(QPointF(*view.center), r, r)
@@ -623,7 +638,7 @@ class PainterStage(QWidget):
                     round(view.center[1], 1),
                     round(view.radius, 1),
                     round(view.mirror_angle, 2),
-                    view.folded,
+                    view.fold_progress if view.folded else 0.0,
                 )
                 if self.mirror_patch_key != key:
                     self.mirror_patch = mirror_texture(
@@ -631,7 +646,7 @@ class PainterStage(QWidget):
                         view.center,
                         view.radius,
                         view.mirror_angle,
-                        view.folded,
+                        view.fold_progress if view.folded else 0.0,
                         d.scene.features.scale,
                         d.scene.features.timestamp,
                     )

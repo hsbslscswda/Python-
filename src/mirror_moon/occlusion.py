@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 
-def hand_matte(rgb, hands):
+def hand_matte(rgb, hands, *, soften_cuffs=False):
     """Keep separate finger silhouettes. No history or predicted wrists on a missing frame."""
     h, w = rgb.shape[:2]
     scale = min(1.0, 576 / max(w, h))
@@ -14,6 +14,7 @@ def hand_matte(rgb, hands):
     if not hands or min(height, width) < 4:
         return None
     matte = np.zeros((height, width), np.uint8)
+    cuffs = []
     for points in hands:
         if len(points) != 21:
             continue
@@ -27,6 +28,8 @@ def hand_matte(rgb, hands):
         points_px = np.rint(xy).astype(np.int32)
         axis = xy[9] - xy[0]
         axis /= max(1.0, math.hypot(*axis))
+        if soften_cuffs:
+            cuffs.append((xy[0], axis, span))
         across = np.array([-axis[1], axis[0]]) * span * 0.25
         cuff = xy[0] - axis * span * 0.19
         palm = np.vstack((xy[[0, 1, 2, 5, 9, 13, 17]], cuff - across, cuff + across))
@@ -38,6 +41,24 @@ def hand_matte(rgb, hands):
             for joint, taper in enumerate((0.32, 0.275, 0.245)):
                 a, b = points_px[base + joint : base + joint + 2]
                 cv2.line(matte, tuple(a), tuple(b), 255, max(1, round(girth * taper)), cv2.LINE_AA)
+    # Continue the palm into a narrowing, feathered wrist, not a hard
+    # straight cut at landmark zero. Bound the work to each local cuff.
+    for origin, axis, span in cuffs:
+        if math.hypot(*axis) < 0.95:
+            continue
+        ox, oy = origin
+        x0, y0 = max(0, int(ox - span * 1.6)), max(0, int(oy - span * 1.6))
+        x1, y1 = min(width, int(ox + span * 1.6)), min(height, int(oy + span * 1.6))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        dx = (np.arange(x0, x1, dtype=np.float32)[None, :] - ox) / span
+        dy = (np.arange(y0, y1, dtype=np.float32)[:, None] - oy) / span
+        length = -dx * axis[0] - dy * axis[1]
+        lateral = np.abs(dx * axis[1] - dy * axis[0])
+        opacity = np.clip((1.40 - length) * 0.94, 0, 1) * np.clip((0.50 - lateral) * 6, 0, 1)
+        opacity[length < 0] = 0
+        roi = matte[y0:y1, x0:x1]
+        np.maximum(roi, (255 * opacity).astype(np.uint8), out=roi)
     x, y, bw, bh = cv2.boundingRect(matte)
     if not bw:
         return None

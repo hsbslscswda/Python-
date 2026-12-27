@@ -3,7 +3,7 @@
 from collections import deque
 
 from .config import DEFAULTS
-from .control import IntensityController
+from .control import ForwardCast, IntensityController
 from .domain import Shape, SpellView
 from .geometry import Hold, arm_lowered, distance, segment_distance, smoothstep
 
@@ -15,6 +15,7 @@ class Circle:
         self.support = self.caster = None
         self.hold = Hold()
         self.controllers = {side: IntensityController() for side in ("left", "right")}
+        self.forward = ForwardCast()
         self.profiles = {}
         self.bent, self.extended = 75.0, 134.0
         self.last_good = self.last_caster = 0.0
@@ -77,13 +78,15 @@ class Circle:
                     self.support = arm.side
                     self.caster = "right" if arm.side == "left" else "left"
                     self.controllers[self.caster] = IntensityController()
+                    self.forward = ForwardCast()
+                    self.last_open = self.last_caster_hand = -1e9
                     self.last_caster = t
                     self.transition("SUMMONING", t)
                     emitted.append(("summon", (), 0.0))
                     break
         if self.state == "SUMMONING" and t - self.entered >= self.cfg.summon_animation:
             self.transition("READY", t)
-        reliable = False
+        reliable = assisted = False
         if self.support is not None:
             support, caster = f.arm(self.support), f.arm(self.caster)
             chest = f.valid and self.chest_fist(support, f)
@@ -117,7 +120,10 @@ class Circle:
                 self.transition("READY", t)
             elif self.state == "READY":
                 if self.hold.ready(
-                    "open", observed_open and (chest or self.session_started), t, self.cfg.cast_hold
+                    "open",
+                    observed_open and (chest or self.session_started or t - self.entered <= 0.85),
+                    t,
+                    self.cfg.cast_hold,
                 ):
                     self.session_started = True
                     self.transition("CAST", t)
@@ -222,7 +228,10 @@ class Circle:
                 endpoints = self.profiles.get(self.caster, (self.bent, self.extended))
                 angle = caster.angle if f.valid and caster.tracked else None
                 normal = control.update(angle, t, *endpoints)
-                reliable = control.reliable
+                reach = self.forward.update(caster, f, observed_open)
+                assisted = reach > normal + 0.01
+                normal = max(normal, reach)
+                reliable = control.reliable and not assisted
                 if (
                     self.state in ("CAST", "TRANSFER", "OVERDRIVE", "RETURN")
                     and not caster.hand_valid
@@ -239,7 +248,7 @@ class Circle:
                     self.transition("READY", t)
                     normal = 0.0
                 if self.state == "OVERDRIVE" and (
-                    reliable or (control.last_good is not None and t - control.last_good < 0.75)
+                    assisted or reliable or (control.last_good is not None and t - control.last_good < 0.75)
                 ):
                     self.intensity = normal + (1.10 + 0.40 * normal - normal) * smoothstep(self.migration)
                 else:
@@ -269,14 +278,16 @@ class Circle:
             "OFF": "一手抬至胸前/颈前握拳或横臂召唤（双手垂放桌面不会误触）",
             "SUMMONING": "极寒冰魄法阵展开中…",
             "READY": "另一手张开抬起开始施法；握拳停法，放下施法手收阵",
-            "CAST": "施法中：伸臂增强；副手搭腕或双掌同时张开共鸣可突破 100% 过载",
+            "CAST": "向镜头伸掌增强，手掌挡住肘部也可施法。搭腕或双掌共鸣可过载",
             "TRANSFER": "极寒冰魄共鸣中：保持搭腕或双掌同辉即可解放暴风雪过载",
             "OVERDRIVE": "冰魔法暴风雪过载 110–150%；松开副手恢复常态，放下施法手收阵",
             "RETURN": "恢复常态施法，召唤手无需回胸",
             "FADING": "收阵中，放松后可重新召唤",
         }
         quality = f.reason if not f.valid else "肘角已读" if reliable else "已识别"
-        if self.state in ("CAST", "TRANSFER", "OVERDRIVE", "RETURN") and not reliable:
+        if assisted:
+            quality = "向前伸掌 · 强度估算中"
+        elif self.state in ("CAST", "TRANSFER", "OVERDRIVE", "RETURN") and not reliable:
             quality = "肘角暂不可靠：强度保持后缓降"
         return SpellView(
             mode="circle",
