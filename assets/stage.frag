@@ -4,6 +4,8 @@ layout(location = 0) out vec4 frag_color;
 layout(location = 1) out vec4 bloom_color;
 
 uniform sampler2D camera_tex;
+uniform sampler2D hand_tex;
+uniform int has_hands;
 uniform vec2 viewport;
 uniform vec2 source_size;
 uniform vec2 center;
@@ -288,6 +290,14 @@ vec2 unmap_point(vec2 px) {
     return clamp(src / source_size, vec2(0.002), vec2(0.998));
 }
 
+// Bounded exposure of existing features. Black objects absorb more light and
+// white fabric keeps its texture as the remaining highlight headroom shrinks.
+vec3 bounce(vec3 surface, vec3 light, float energy) {
+    float albedo = dot(surface, vec3(0.2126, 0.7152, 0.0722));
+    vec3 exposure = light * energy * (0.06 + 1.8 * albedo);
+    return surface + (1.0 - surface) * exposure / (1.0 + exposure);
+}
+
 void main() {
     vec2 px = uv * viewport;
     float s_scale = min(viewport.x / source_size.x, viewport.y / source_size.y);
@@ -303,6 +313,9 @@ void main() {
 
     vec2 cam_uv = vec2(mirrored == 1 ? 1.0 - src.x / source_size.x : src.x / source_size.x, src.y / source_size.y);
 
+    vec2 silhouette = has_hands == 1 ? texture(hand_tex, cam_uv).rg : vec2(0.);
+    float hand = smoothstep(0.28, 0.72, silhouette.r);
+    vec2 camera_axis = vec2(mirrored == 1 ? -1.0 : 1.0, 1.0);
     vec2 refract_offset = vec2(0.0);
     if (object_count > 0) {
         for (int i = 0; i < 12; i++) {
@@ -323,7 +336,7 @@ void main() {
         }
     }
 
-    vec3 color = texture(camera_tex, clamp(cam_uv + refract_offset, vec2(0.001), vec2(0.999))).rgb;
+    vec3 color = texture(camera_tex, clamp(cam_uv + refract_offset * (1.0 - hand), vec2(0.001), vec2(0.999))).rgb;
     vec3 bloom = vec3(0.0);
     float shoulder_px = max(45.0, shoulder * s_scale);
 
@@ -393,9 +406,14 @@ void main() {
             array_alpha = clamp(array_alpha + (rim_mist * 0.42 + rim_wave * 0.55) * visibility, 0.0, 1.0);
         }
 
+        vec3 plate = color;
+        float scatter = (1.0 - smoothstep(0.56, 1.75, r_arr)) * visibility;
+        float ice_gain = clamp(effect_gain, 0.45, 1.25);
+        color = bounce(plate, vec3(0.09, 0.56, 1.0), scatter * ice_gain * (0.20 + power * 0.22));
         float metal_peak = max(array_rgb.r, max(array_rgb.g, array_rgb.b));
         vec3 metal_material = array_rgb / (1.0 + metal_peak * 0.45);
-        color = mix(color, metal_material, array_alpha * clamp(effect_gain, 0.45, 1.0));
+        float transmission = 0.62 + 0.24 * smoothstep(0.25, 1.25, metal_peak);
+        color = mix(color, metal_material, array_alpha * transmission * min(ice_gain, 1.0));
         bloom += array_rgb * visibility * (0.14 + 0.10 * over);
 
         if (power > 0.01) {
@@ -556,7 +574,12 @@ void main() {
                 vec3 mist_bright = magicColor(ice_surface);
                 vec3 mist_col = mix(mist_dark, mist_mid, smoothstep(0.0, 0.56, mist_light));
                 mist_col = mix(mist_col, mist_bright, smoothstep(0.50, 0.98, mist_light));
-                color = mix(color, mist_col, clamp(mist_density * gain_m, 0.0, 0.70));
+                float frost_light = flank_profile * min(power, 1.0) * visibility * ice_gain;
+                scatter = max(scatter, frost_light);
+                color = bounce(color, vec3(0.06,0.48,1.0), 0.44 * frost_light);
+                float optical_depth = max(0.0, mist_density * gain_m);
+                float fog = 1.0 - exp(-0.67 * optical_depth);
+                color = mix(color, mist_col, min(fog, 0.47) * (1.0 - 0.6 * hand));
 
                 // Composite Layer B: Multi-Depth Glacial Ice Crystals, Helical Vortex Ribbons & Shockwave Rings
                 float crystal_shadow = clamp(snow_body + shard_body, 0.0, 1.0);
@@ -566,7 +589,7 @@ void main() {
                 vec3 rime_white_spec = ice_surface;
                 vec3 surround_rgb = deep_glacier_blue * (snow_deep * 0.85 + shard_body * 0.45 + helical_vortex * 0.35)
                                   + clear_ice_blue * (helical_vortex * 0.65 + shockwave_rings * 0.72 + snow_mid * 0.75 + shard_body * 0.55)
-                                  + rime_white_spec * (helical_vortex * 0.58 + shockwave_rings * 0.70 + snow_spec * 1.05 + shard_spec * 1.15);
+                                  + rime_white_spec * (helical_vortex * 0.58 + shockwave_rings * 0.70 + snow_spec * 0.76 + shard_spec * 1.15);
                 surround_rgb = magicColor(surround_rgb);
                 float surround_peak = max(surround_rgb.r, max(surround_rgb.g, surround_rgb.b));
                 color = mix(color, surround_rgb / (1.0 + surround_peak * 0.40),
@@ -581,9 +604,22 @@ void main() {
                 core_rgb = magicColor(core_rgb);
                 float core_peak = max(core_rgb.r, max(core_rgb.g, core_rgb.b));
                 vec3 core_material = core_rgb / (1.0 + core_peak * 0.54);
-                color = mix(color, core_material, clamp(lethal_core_energy * gain_m * 0.60, 0.0, 0.91));
+                float core_alpha = clamp(lethal_core_energy * gain_m * 0.60, 0.0, 0.91);
+                if (core_alpha > 0.02) {
+                    vec2 bend = camera_axis * (q_front * 0.036 + ortho_2d * (facet_contrast - 0.5) * 0.095);
+                    vec3 through = texture(camera_tex, clamp(cam_uv + bend * radius / source_size, 0.002, 0.998)).rgb;
+                    core_material = mix(core_material, through * vec3(0.74,0.92,1.0), 0.34 - 0.24 * facet_contrast);
+                }
+                color = mix(color, core_material, core_alpha);
                 bloom += (core_material * 0.20 + surround_rgb * 0.12) * gain_m;
             }
+        }
+        if (hand > 0.0) {
+            float frost = scatter * (0.24 + 0.45 * min(power, 1.0)) * silhouette.g;
+            vec3 lit_hand = bounce(plate, vec3(0.15, 0.72, 1.0), frost * 0.85);
+            float cover = hand * (0.43 + 0.54 * silhouette.g);
+            color = mix(color, lit_hand, cover);
+            bloom *= 1.0 - cover;
         }
     }
 
@@ -673,6 +709,11 @@ void main() {
                 vec3(0.95, 0.84, 0.62) * (outer_rim + inner_rim * 0.90 + bevel_rim * 0.65 + scroll_pat * 0.75) +
                 vec3(0.90, 0.98, 1.00) * corner_gems * 1.25;
 
+            // Sample the room in the narrow silver bevel only. The CPU frozen
+            // patch and the live glass still use the same interior mapping.
+            vec2 probe = cam_uv + camera_axis * normalize(q + vec2(0.0001)) * radius * 0.24 / source_size;
+            vec3 room = texture(camera_tex, clamp(probe, 0.002, 0.998)).rgb;
+            frame_col *= vec3(0.34, 0.40, 0.47) + 0.73 * room;
             // Explicit closing state fades the rim as the clean interior dissolves.
             frame_col *= mirror_closing == 1 ? visibility : 1.0;
             color = mix(color, color * 0.4, inlay_band * visibility * 0.65);
@@ -699,10 +740,14 @@ void main() {
             vec2 p = px - c;
 
             if (kind == 1 || kind == 2) {
+                if (kind == 1 && length(p) > 1.90 * r) continue;
+                vec3 under_water = color;
+                vec3 prior_bloom = bloom;
                 vec2 obj_vel = m.xy;
-                if (mirrored == 1) obj_vel.x = -obj_vel.x;
+                // Compute motion and optical normals together in camera coordinates.
+                p *= camera_axis;
                 float speed = length(obj_vel);
-                vec2 v_dir = (speed > 4.0) ? (obj_vel / speed) : normalize(vec2(mirrored == 1 ? -1.0 : 1.0, -0.04));
+                vec2 v_dir = (speed > 4.0) ? (obj_vel / speed) : normalize(vec2(1.0, -0.04));
                 vec2 v_ort = vec2(-v_dir.y, v_dir.x);
                 float stretch = clamp(speed / 650.0, 0.0, 0.18);
 
@@ -813,13 +858,14 @@ void main() {
                         }
                     }
                     vec3 sur_water = vec3(0.48, 0.86, 0.98) * (tendril * 0.65 + droplets * 0.75) + vec3(0.98, 1.00, 1.00) * (tendril * 0.35 + drop_spec * 1.15);
-                    color = mix(color, sur_water, clamp((tendril * 0.55 + droplets * 0.85) * o.w, 0.0, 0.82));
+                    color = mix(color, sur_water, clamp((tendril * 0.20 + droplets * 0.58) * o.w, 0.0, 0.82));
                 }
 
                 float slosh = 0.022 * sin(ang * 3.0 - time * 3.8 + m.z)
                             + 0.012 * cos(ang * 5.0 + time * 5.2)
                             + 0.007 * sin(ang * 7.0 - time * 6.8);
-                vec2 u_liq = u * (1.0 - slosh);
+                float undulation = noise(u * 6.0 + vec2(time * 0.66, -time * 1.28)) - 0.5;
+                vec2 u_liq = u * (1.0 - slosh + undulation * 0.042);
                 float d2 = dot(u_liq, u_liq);
 
                 if (d2 < 1.0) {
@@ -836,20 +882,29 @@ void main() {
 
                     // Snell spherical lens refraction of the background camera feed
                     vec3 R_vec = refract(vec3(0.0, 0.0, -1.0), N, 1.0 / 1.333);
-                    vec2 refr_uv = clamp(cam_uv + R_vec.xy * (0.088 * (1.0 - z * 0.30)), vec2(0.002), vec2(0.998));
+                    // Use lens radius in source pixels. A mirrored preview must bend
+                    // the same scene inward, independent of aspect ratio or zoom.
+                    vec2 lens = o.z / source_size;
+                    vec2 refr_uv = clamp(cam_uv + R_vec.xy * lens * (1.38 - 0.42*z), 0.002, 0.998);
+                    vec2 dispersion = N.xy * lens * 0.012 * (1.0-z);
+                    vec2 reflection_uv = clamp(cam_uv - lens * N.xy * (1.8 + 1.2*z), 0.002, 0.998);
+                    vec2 spread = lens * 0.066;
+                    vec3 environment = (texture(camera_tex, reflection_uv).rgb * 2.0
+                                      + texture(camera_tex, clamp(reflection_uv + spread,0.002,0.998)).rgb
+                                      + texture(camera_tex, clamp(reflection_uv - spread,0.002,0.998)).rgb) * 0.25;
                     vec3 refracted_bg = vec3(
-                        texture(camera_tex, clamp(refr_uv + N.xy * 0.0025 * (1.0 - z), vec2(0.002), vec2(0.998))).r,
+                        texture(camera_tex, clamp(refr_uv + dispersion, vec2(0.002), vec2(0.998))).r,
                         texture(camera_tex, refr_uv).g,
-                        texture(camera_tex, clamp(refr_uv - N.xy * 0.0025 * (1.0 - z), vec2(0.002), vec2(0.998))).b
+                        texture(camera_tex, clamp(refr_uv - dispersion, vec2(0.002), vec2(0.998))).b
                     );
 
                     // Natural crystal-clear aqua refraction & bottom-right internal caustic focusing
                     float focus_grad = clamp(dot(u_liq, normalize(vec2(0.52, 0.62))) * 0.62 + 0.38, 0.0, 1.0);
                     float path_len = (1.0 - z * 0.68) * 1.20;
-                    vec3 absorption = exp(-vec3(0.24, 0.042, 0.008) * path_len);
+                    vec3 absorption = exp(-vec3(0.13, 0.036, 0.012) * path_len);
                     vec3 clear_water = refracted_bg * absorption
-                                     + vec3(0.02, 0.14, 0.26) * (1.0 - z) * 0.48
-                                     + vec3(0.10, 0.44, 0.66) * pow(focus_grad, 2.1) * z * 0.92;
+                                     + vec3(0.02, 0.14, 0.26) * (1.0 - z) * 0.20
+                                     + vec3(0.10, 0.44, 0.66) * pow(focus_grad, 2.1) * z * 0.27;
 
                     // Continuous interconnected ridged caustic network
                     vec2 caust_uv = N.xy * 2.5 + warp_w * 0.85 + vec2(time * 0.75, -time * 0.55);
@@ -884,16 +939,31 @@ void main() {
                         }
                     }
 
-                    vec3 water_rgb = clear_water
-                                   + vec3(0.38, 0.86, 1.00) * (smooth_caustic * 0.58 + tir_crescent * 0.92)
-                                   + vec3(0.78, 0.95, 1.00) * (fresnel * 0.92 + spec_back)
-                                   + vec3(0.98, 1.00, 1.00) * (meniscus_arc * 0.95 + meniscus_dot * 1.15 + bubbles);
+                    vec3 water_rgb = mix(clear_water, environment, 0.045 + 0.66 * fresnel)
+                                   + vec3(0.38, 0.86, 1.00) * (smooth_caustic * 0.26 + tir_crescent * 0.72)
+                                   + vec3(0.78, 0.95, 1.00) * (fresnel * 0.64 + spec_back)
+                                   + vec3(0.98, 1.00, 1.00) * (meniscus_arc * 0.48 + meniscus_dot * 0.78 + bubbles * 0.72) * (0.88 + environment * 0.54);
 
-                    float edge_aa = (1.0 - smoothstep(0.92, 1.0, d2)) * o.w;
+                    // Broken highlights follow the moving surface instead of a fixed white ring.
+                    float fold = 0.77 + 0.10 * (h0 - 0.5) + 0.05 * undulation;
+                    float glint = 1.0 - smoothstep(0.002, 0.025, abs(r_norm - fold + hy*0.7));
+                    float grazing = smoothstep(0.32, 0.94, r_norm) * (1.0 - smoothstep(0.95,1.0,r_norm));
+                    float sparkle = smoothstep(0.36, 0.76, caust_net) * grazing;
+                    water_rgb += (vec3(0.54,0.75,0.88) + environment*0.42)
+                               * (sparkle * 0.36 + glint * (0.075 + 0.47 * meniscus_arc));
+                    float edge_aa = (1.0 - smoothstep(0.946, 1.0, d2)) * o.w;
                     color = mix(color, water_rgb, edge_aa);
                     bloom += (vec3(0.55, 0.90, 1.0) * (fresnel * 0.30 + tir_crescent * 0.38) + vec3(1.0) * (meniscus_arc * 0.55 + meniscus_dot * 0.65)) * edge_aa;
                 }
 
+                if (kind == 1) {
+                    float pool = 1.0 - smoothstep(0.80, 1.90, u_len);
+                    float ripple = sin(15.0*u.y + 3.5*sin(5.0*u.x - time*2.0) + time*3.0);
+                    float caustic = pool * o.w * (0.12 + 0.28 * pow(max(0.0, ripple), 6.0));
+                    vec3 wet = bounce(under_water, vec3(0.32, 0.82, 1.0), caustic);
+                    color = mix(color, wet, hand);
+                    bloom = mix(bloom, prior_bloom, hand);
+                }
                 // Composite the front half of the 3D Mach sonic-boom vapor ring & leading bow shockwave over the flying orb!
                 if (kind == 2) {
                     if (front_boom_mask > 0.01) {
@@ -938,6 +1008,17 @@ void main() {
             else if (kind == 4) {
                 vec2 obj_vel = m.xy;
                 if (mirrored == 1) obj_vel.x = -obj_vel.x;
+                float dist2 = dot(p,p) / (r*r);
+                if (dist2 > 22.0) continue;
+                float flicker = 0.95 + 0.09*sin(time*8.1 + m.z*3.7) + 0.055*sin(time*13.7 + float(i));
+                float light = flicker * o.w * clamp(effect_gain,0.45,1.25)
+                            * (1.0 - smoothstep(8.0,22.0,dist2)) / (1.0 + 0.61*dist2);
+                vec3 amber = vec3(1.0,0.32,0.043);
+                color *= 1.0 - vec3(0.,0.038,0.23) * min(1.0,light*1.45);
+                color = bounce(color, amber, light * (1.50 + 1.16 * silhouette.g));
+                color += (1.0 - color) * amber * light * (0.098 + 0.12 * silhouette.g);
+                vec3 lit_surface = color;
+                vec3 prior_bloom = bloom;
                 float shear_x = clamp(-obj_vel.x / 420.0, -0.45, 0.45);
 
                 vec2 u = vec2(p.x / r, (p.y + r * 0.42) / (r * 1.55));
@@ -1029,9 +1110,13 @@ void main() {
                                           * (1.0 - smoothstep(0.65, 0.85, u.y));
                         float alpha = clamp(smoothstep(0.02, 0.22, temp + soot_smoke * 0.5) * 0.95 + sparks, 0.0, 1.0) * o.w * bounds_fade;
                         float gain_f = clamp(effect_gain, 0.45, 1.30);
-                        color = mix(color, color * 0.28, alpha * 0.68);
-                        color += fire_rgb * alpha * gain_f;
+                        float density = smoothstep(0.06, 0.90, temp);
+                        vec3 source_fire = clamp(fire_rgb * (0.80 + 0.20 * gain_f), 0.0, 1.0);
+                        source_fire = max(source_fire, color * (1.0 - 0.45 * soot_smoke));
+                        color = mix(color, source_fire, alpha * (0.32 + 0.68 * density));
                         bloom += (fire_rgb * smoothstep(0.45, 1.15, temp) * 0.50 + vec3(1.0, 0.72, 0.22) * sparks * 0.65) * o.w * gain_f * bounds_fade;
+                        color = mix(color, lit_surface, hand);
+                        bloom = mix(bloom, prior_bloom, hand);
                     }
                 }
             }

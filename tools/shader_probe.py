@@ -44,7 +44,7 @@ def main():
     source = (ROOT / "assets/stage.frag").read_text("utf-8")
     vertices = np.array((-1, -1, 1, -1, -1, 1, 1, 1), dtype="f4")
 
-    def draw(fragment, rgb, size, timings=None, **overrides):
+    def draw(fragment, rgb, size, timings=None, matte=None, **overrides):
         program = ctx.program(vertex_shader=VERTEX, fragment_shader=fragment)
         buffer = ctx.buffer(vertices.tobytes())
         vao = ctx.vertex_array(program, [(buffer, "2f", "position")])
@@ -83,6 +83,10 @@ def main():
             object_count=0,
             cast_direction=(0.25, -0.10, -1.0),
         )
+        if matte is not None:
+            hand = ctx.texture((matte.shape[1], matte.shape[0]), 2, matte.tobytes(), alignment=1)
+            hand.use(4)
+            values.update(hand_tex=4, has_hands=1)
         values.update(overrides)
         for name, value in values.items():
             if name in program:
@@ -108,6 +112,8 @@ def main():
         )
         for resource in (vao, buffer, fbo, *colors, texture, program):
             resource.release()
+        if matte is not None:
+            hand.release()
         return pixels
 
     flat = np.full((360, 640, 3), (24, 37, 54), dtype="uint8")
@@ -148,6 +154,34 @@ def main():
         white_after = float(np.mean(np.all(current >= 245, axis=-1)))
         report["fixed_input_near_white_fraction"] = {"before": white_before, "after": white_after}
         assert white_after <= max(white_before * 1.10, 0.001), report
+
+    # A foreground finger must hide a held orb but leave a travelling projectile intact.
+    mask = np.zeros((360, 640, 2), np.uint8)
+    mask[200:282, 369:390] = 255
+    params = dict(mode=3, object_count=1, objects=objects, object_motion=motions)
+    motions[0] = (0.0, 0.0, 1.25, 1.0)
+    without = draw(source, flat, (640, 360), **params)
+    held = draw(source, flat, (640, 360), matte=mask, **params)
+    flipped = draw(source, flat, (640, 360), matte=mask, mirrored=1, **params)
+    assert np.mean(np.abs(held.astype(float) - flipped[:, ::-1])) < 0.15
+    assert not np.array_equal(without[200:240, 369:390], held[200:240, 369:390])
+    assert np.array_equal(held[:, :350], without[:, :350])
+    assert np.array_equal(held[:, :220], flat[:, :220])
+    motions[0] = (440.0, -8.0, 0.5, 2.0)
+    shot = draw(source, flat, (640, 360), matte=mask, **params)
+    assert np.array_equal(shot, draw(source, flat, (640, 360), **params))
+    motions[0] = (0.0, 0.0, 1.25, 4.0)
+    params["mode"] = 4
+    flame = draw(source, flat, (640, 360), matte=mask, **params)
+    spill = flame[265, 378].astype(float) - flat[265, 378]
+    assert spill[0] > spill[1] > spill[2] and spill[0] > 10
+    assert np.array_equal(flame[:, :100], flat[:, :100])
+    motions[0] = (0.0, 0.0, 1.25, 4.0)
+    objects[0] = (350.0, 205.0, 48.0, 0.0)
+    assert np.array_equal(draw(source, flat, (640, 360), matte=mask, **params), flat)
+    report["compositing"] = dict(
+        held_occlusion=True, mirrored=True, free_shot=True, warm_spill_rgb=spill.tolist(), off_clean=True
+    )
 
     # Sample the complete current mirror fragment on exactly the CPU patch's grid.
     # Exclude its exterior frame; frozen shards retain the mirror interior image.
