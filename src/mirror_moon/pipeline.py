@@ -195,6 +195,13 @@ class Pipeline:
                 tracker.extractor.ice_caster = (
                     self.engine.circle.caster if self.engine.mode == self.controls.mode == "circle" else None
                 )
+                tracker.extractor.water_owner = (
+                    self.engine.water.owner
+                    if self.engine.mode == self.controls.mode == "water"
+                    and self.engine.water.has_orb
+                    and not self.engine.water.scaling
+                    else None
+                )
                 features = tracker.process(frame.rgb, frame.captured, frame.frame_id)
                 if self.stop_event.is_set():
                     break

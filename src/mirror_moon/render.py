@@ -2,6 +2,7 @@ import math
 import time
 from collections import deque
 from dataclasses import replace
+from statistics import median
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -85,6 +86,12 @@ class RenderState:
 
     def _reset_filters(self):
         self.disk = None
+        self.anchors = deque(maxlen=3)
+        self.display_yaw = None
+        self.moving = [False] * 4
+        self.normals = deque(maxlen=3)
+        self.ice_power = 0.0
+        self.water_path = None
         self.last_disk_t = None
         self.palm = (0.0, 0.0)
         self.direction = (0.0, 0.0, -1.0)
@@ -105,51 +112,164 @@ class RenderState:
         if view.mode == "circle" and view.visibility > 0.0:
             dt = f.timestamp - self.last_disk_t if self.last_disk_t is not None else 1.0
             self.last_disk_t = f.timestamp
-            measured = (*view.center, view.radius, f.body_yaw or 0.0)
-            if self.disk is None or dt > 0.35 or dt < 0:
-                self.previous_measurement = self.disk = measured
-            elif dt > 0 and f.valid:
-
-                def damp(prev, prior, sample, band):
-                    error = sample - prev
-                    if abs(error) <= band:
-                        return prev
-                    # Reject an isolated jump. Sustained movement catches up on the next frame.
-                    if abs(prior - prev) <= band and abs(error) > 3 * band:
-                        error = math.copysign(2 * band, error)
-                    rate = 4.0 + 22.0 * min(1.0, (abs(error) / band - 1.0) / 7.0)
-                    return prev + (error - math.copysign(band, error)) * (1.0 - math.exp(-rate * dt))
-
-                eps = max(1.8, 0.016 * self.disk[2])
-                self.disk = tuple(
-                    damp(old, prior, new, band)
-                    for old, prior, new, band in zip(
-                        self.disk, self.previous_measurement, measured, (eps, eps, eps * 1.35, 0.065)
-                    )
+            yaw = f.body_yaw if f.body_yaw is not None else (self.disk[3] if self.disk else 0.0)
+            frontal = self.disk is None or abs(self.disk[3]) < 0.10
+            if abs(yaw) < (0.245 if frontal else 0.15):
+                yaw = 0.0
+            measured = (*view.center, view.radius, yaw)
+            if self.disk is None or dt < 0 or dt > 0.85:
+                self.disk = measured
+                self.anchors.clear()
+                self.normals.clear()
+                self.moving = [False] * 4
+                self.ice_power = view.intensity
+            if dt > 0.35:
+                self.anchors.clear()
+                self.normals.clear()
+                self.moving = [False] * 4
+            if dt > 0 and f.valid and view.state != "FADING":
+                self.anchors.append(measured)
+                # Do not follow a noisy torso sample with a slow spring: hold
+                # the last pose until a *sustained* change starts a movement.
+                # Once moving, use a much smaller stop threshold.
+                moving_to_hand = view.migration > 0.13 or (self.scene and self.scene.spell.migration > 0.13)
+                recent = list(self.anchors)[-3:]
+                scale = max(72.0, self.disk[2])
+                band = max(4.0, scale * (0.025 if moving_to_hand else 0.052))
+                values = list(self.disk)
+                for i, gate in enumerate((band, band, scale * 0.078, 0.155)):
+                    diffs = [r[i] - self.disk[i] for r in recent]
+                    error = median(diffs)
+                    if len(diffs) < 3:
+                        continue
+                    if not self.moving[i]:
+                        if abs(error) <= gate or not all(
+                            d * math.copysign(1, error) > gate for d in diffs[-3:]
+                        ):
+                            continue
+                        self.moving[i] = True
+                    if abs(error) < gate * 0.30:
+                        self.moving[i] = False
+                        continue
+                    # Cap displacement even if the camera stalls. A single
+                    # dropped frame must never snap the disk to the hand.
+                    step = min(dt, 0.036)
+                    fast = moving_to_hand or abs(error) > gate * 3
+                    if i == 3:
+                        limit = (3.55 if abs(error) > 0.19 else 1.03) * step
+                    elif i == 2 and not moving_to_hand:
+                        limit = scale * 0.28 * step
+                    else:
+                        limit = scale * (4.2 if moving_to_hand else 1.60 if fast else 0.78) * step
+                    delta = error * (1.0 - math.exp(-step * (20.0 if fast else 12.0)))
+                    if i == 3 and yaw == 0 and abs(error) < 0.16 and abs(self.disk[i]) < 0.17:
+                        delta = -self.disk[i]
+                    values[i] += max(-limit, min(limit, delta))
+                self.disk = tuple(values)
+            if view.intensity <= 0:
+                self.ice_power = 0.0
+            else:
+                self.ice_power += (view.intensity - self.ice_power) * (
+                    1.0 - math.exp(-min(max(dt, 0.0), 0.1) * 17.0)
                 )
-                self.previous_measurement = measured
+            view = replace(view, intensity=self.ice_power)
             view = replace(view, center=self.disk[:2], radius=self.disk[2])
             smoothed_features = replace(f, body_yaw=self.disk[3])
             arm = f.arm(view.caster) if view.caster else None
             if arm and (arm.hand_valid or (arm.tracked and self.caster is None)):
                 raw = arm.palm or arm.wrist
                 normal = arm.normal or (0.0, 0.0, -1.0)
+                # Treat the palm as a plane. Choose its camera-facing normal
+                # consistently, with a small cone around head-on casting.
+                if normal[2] > 0.15:
+                    normal = tuple(-x for x in normal)
+                if abs(normal[2]) > 0.955:
+                    normal = (0.0, 0.0, -1.0)
+                if self.caster != arm.side:
+                    self.normals.clear()
+                self.normals.append(normal)
+                normal = tuple(median(c) for c in zip(*self.normals))
                 k = 1.0 if self.caster != arm.side or dt > 0.35 else 1.0 - math.exp(-max(0.0, dt) * 36)
                 self.palm = tuple(a + (b - a) * k for a, b in zip(self.palm, raw))
-                self.direction = tuple(a + (b - a) * k for a, b in zip(self.direction, normal))
+                kd = 1.0 if self.caster != arm.side else 1.0 - math.exp(-max(dt, 0.0) * 12)
+                direction = tuple(a + (b - a) * kd for a, b in zip(self.direction, normal))
+                self.direction = tuple(x / max(0.001, math.hypot(*direction)) for x in direction)
                 self.caster = arm.side
             elif not arm or self.caster != arm.side:
                 self.palm, self.direction, self.caster = view.center, (0.0, 0.0, -1.0), None
         else:
-            self.disk = self.caster = self.last_disk_t = None
+            self.disk = self.caster = self.last_disk_t = self.display_yaw = None
+        self._water_sample(scene)
         self.scene, self.image = (
             replace(scene, spell=view, features=smoothed_features),
             qimage(scene.frame.rgb),
         )
 
+    def _water_sample(self, scene):
+        # The shader draws EffectObject, not SpellView.center. Carry the
+        # previously painted ball forward and interpolate only the held ball.
+        v = scene.spell
+        old = self.scene.spell if self.scene else None
+        if not (v.mode == "water" and v.state == "HELD" and v.objects and v.objects[0].kind == 1):
+            self.water_path = None
+            return
+        arm = scene.features.arm(v.caster)
+        dt = scene.features.timestamp - self.scene.features.timestamp if self.scene else 0.0
+        if not (
+            old
+            and old.state == "HELD"
+            and v.caster == old.caster
+            and 0.008 < dt < 0.18
+            and (arm.hand_valid or arm.tracked)
+        ):
+            self.water_path = None
+            return
+        start = self.display_center or old.center
+        length = math.dist(start, v.center)
+        # Bound interpolation lag in pixels. Only continue a confirmed
+        # straight movement for part of one display interval.
+        lead = (0.0, 0.0)
+        delta = tuple(x - y for x, y in zip(v.center, old.center))
+        if self.water_path and arm.hand_valid:
+            prev = self.water_path[-1]
+            speed = math.hypot(*delta)
+            if speed > 2 and sum(x * y for x, y in zip(prev, delta)) > 0.82 * speed * math.hypot(*prev):
+                lead = tuple(x * min(0.34, 9.0 / speed) for x in delta)
+        self.water_path = (scene.completed, dt, start, min(length * 0.56, 14.0), lead, delta)
+
+    def _held_water(self, spell, now):
+        if not self.water_path:
+            self.display_center = spell.center
+            return spell
+        stamp, interval, start, lag, lead, _ = self.water_path
+        # Use frame completion time, never wall time since camera exposure.
+        t = max(0.0, now - stamp) / min(0.082, interval)
+        distance = max(0.001, math.dist(start, spell.center))
+        remain = (1.0 - min(1.0, t / 0.64)) * lag / distance
+        follow = max(0.0, min(1.0, (t - 0.64) / 0.45))
+        if t > 1.25:
+            follow *= max(0.0, 1.0 - (t - 1.25) / 0.95)
+        pos = tuple(b + (a - b) * remain + c * follow for a, b, c in zip(start, spell.center, lead))
+        self.display_center = pos
+        ball = replace(spell.objects[0], center=pos)
+        return replace(spell, center=pos, objects=(ball, *spell.objects[1:]))
+
     def interpolated_view(self, now):
-        """Time-based display easing between tracking updates; this does not predict missing motion."""
+        """Ease display coordinates without mutating the gesture or launch model."""
         spell = self.scene.spell
+        if spell.mode == "circle" and spell.visibility > 0:
+            yaw = self.scene.features.body_yaw or 0.0
+            if self.display_yaw is None or self.last_interp_t is None:
+                self.display_yaw = yaw
+            elif now > self.last_interp_t:
+                self.display_yaw += (yaw - self.display_yaw) * (
+                    1.0 - math.exp(-min(0.05, now - self.last_interp_t) * 24.0)
+                )
+        if spell.mode == "water":
+            if spell.state == "HELD" and spell.objects and spell.objects[0].kind == 1:
+                return self._held_water(spell, now)
+            self.display_center = spell.center
+            return spell
         if spell.visibility <= 0.001 or self.last_interp_t is None or now <= self.last_interp_t:
             self.display_center = spell.center
             self.display_radius = spell.radius
@@ -389,7 +509,7 @@ class GLStage(QOpenGLWidget):
                 "folded": spell.fold_progress if spell.folded else 0.0,
                 "effect_gain": d.gain,
                 "quality": d.quality,
-                "body_yaw": f.body_yaw or 0.0,
+                "body_yaw": d.display_yaw if d.display_yaw is not None else f.body_yaw or 0.0,
                 "mirror_time": f.timestamp % 4096,
                 "mirror_closing": int(spell.state == "CLOSING"),
             }

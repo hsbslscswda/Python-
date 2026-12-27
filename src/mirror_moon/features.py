@@ -74,6 +74,7 @@ class FeatureExtractor:
         self.pose_anchor = None
         self.arm_offsets = {}
         self.ice_caster = None
+        self.water_owner = None
 
     def extract(self, hands, pose, width, height, timestamp, frame_id):
         if self.last_t is not None and (timestamp - self.last_t > 0.5 or timestamp < self.last_t):
@@ -234,6 +235,32 @@ class FeatureExtractor:
                 and (q < 0.40 or distance(hand[0], xy(wrist)) > 0.68 * scale)
                 and (close < 0.56 or (prior and age < 0.35 and distance(hand[0], prior[0]) < 0.42 * scale))
             )
+            if (
+                self.water_owner == side
+                and body
+                and len(sets) == 1
+                and not collapsed
+                and q >= 0.64
+                and distance(hand[0], xy(wrist)) < 0.27 * scale
+                and (not reliable(other, 0.45) or distance(hand[0], xy(other)) > 0.36 * scale)
+            ):
+                # The same wrist and palm can move farther than a shoulder
+                # width during a fast sweep. Trust paired current evidence.
+                return distance(hand[0], xy(wrist)) / scale
+            if (
+                self.water_owner == side
+                and prior
+                and 0.0 < age < 0.70
+                and body
+                and len(sets) == 1
+                and len(candidates) == 1
+                and q < 0.35
+                and not (reliable(other, 0.40) and distance(hand[0], xy(other)) < 0.38 * scale)
+            ):
+                step = distance(hand[0], prior[0]) / scale
+                category, score = label(index)
+                if step < 0.44 or (step < 0.95 and category == side and score > 0.75):
+                    return 0.22 + 0.40 * step
             if collapsed:
                 geometric = 0.12 if label(index)[0] == side else 1.35
             elif aligned:
@@ -399,44 +426,26 @@ class FeatureExtractor:
         if world and reliable(11, 0.35) and reliable(12, 0.35):
             v = tuple(getattr(world[12], axis) - getattr(world[11], axis) for axis in ("x", "y", "z"))
             if all(math.isfinite(x) for x in v) and 0.06 < math.dist(v, (0.0, 0.0, 0.0)) < 0.92:
-                yaw_3d = math.atan2(v[2], max(0.05, abs(v[0])))
-                nose_offset = 0.0
-                vert_shoulder_ref = self.reference_scale or shoulder_width
-                if reliable(0, 0.38) and finite(11) and finite(12):
-                    mid_sh_x = 0.5 * (xy(11)[0] + xy(12)[0])
-                    mid_sh_y = 0.5 * (xy(11)[1] + xy(12)[1])
-                    nose_offset = (mid_sh_x - xy(0)[0]) / max(24.0, shoulder_width)
-                    # Vertical neck/head span is invariant when rotating around spine Y-axis (even if user started sideways!)
-                    neck_vert = abs(mid_sh_y - xy(0)[1]) * 1.92
-                    vert_shoulder_ref = max(vert_shoulder_ref, neck_vert)
-                if torso:
-                    vert_shoulder_ref = max(vert_shoulder_ref, torso * 0.74)
-                foreshorten_yaw = 0.0
-                foreshorten = 0.0
-                if vert_shoulder_ref > 0 and shoulder_width > 0:
-                    ratio = max(0.25, min(1.0, shoulder_width / max(1.0, vert_shoulder_ref)))
-                    foreshorten = 1.0 - ratio
-                    if foreshorten > 0.05:
-                        foreshorten_yaw = math.acos(ratio) * 0.86
-                sign_hint = yaw_3d if abs(yaw_3d) >= abs(nose_offset * 0.50) else nose_offset * 0.70
-                if abs(sign_hint) > 1e-4 and (
-                    foreshorten > 0.06 or abs(yaw_3d) > 0.18 or abs(nose_offset) > 0.13
-                ):
-                    signed_fs = math.copysign(foreshorten_yaw, sign_hint)
-                    raw_yaw = yaw_3d * 0.74 + signed_fs * 0.52 + nose_offset * 0.42
-                    raw_yaw = max(-1.08, min(1.08, raw_yaw))
-                else:
-                    gate = 0.35 + 0.65 * smoothstep(foreshorten / 0.18)
-                    raw_yaw = yaw_3d * gate
-                    if abs(raw_yaw) < 0.10:
-                        raw_yaw = 0.0
-                yaw = self.yaw_filter(raw_yaw, timestamp)
-                if abs(yaw) < 0.03:
+                # Resolve the normal toward the camera using screen left-to-right
+                # shoulder order. Head turns and neck length are not torso yaw.
+                order = 1.0 if xy(12)[0] >= xy(11)[0] else -1.0
+                depth_yaw = math.atan2(v[2] * order, max(0.05, abs(v[0])))
+                reference = max(1.0, self.reference_scale or shoulder_width)
+                compression = max(0.0, 1.0 - shoulder_width / reference)
+                # The apparent span corroborates an existing shoulder turn,
+                # but moving away from the camera cannot create one by itself.
+                amount = abs(depth_yaw)
+                if compression > 0.08 and amount > 0.26:
+                    span_yaw = math.acos(max(0.25, 1.0 - compression))
+                    amount += 0.18 * max(-0.22, min(0.22, span_yaw - amount))
+                amount *= smoothstep((amount - 0.14) / 0.20)
+                raw = math.copysign(min(1.08, amount), depth_yaw)
+                yaw = self.yaw_filter(raw, timestamp)
+                if abs(yaw) < 0.045:
                     yaw = 0.0
                 self.last_yaw = yaw
-        elif valid and self.last_yaw:
-            self.last_yaw *= 0.92
-            yaw = self.last_yaw if abs(self.last_yaw) >= 0.03 else 0.0
+        elif valid:
+            yaw = self.last_yaw
         if not valid and any(a.hand_valid for a in result):
             reason = "仅手部识别：水球/火焰可用"
             if self.last_body is None:

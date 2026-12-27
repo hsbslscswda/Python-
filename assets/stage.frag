@@ -365,7 +365,7 @@ void main() {
         float v_scr = dot(p, perp_dir) / R;
         float persp_denom = max(0.40, cos_tilt - u_scr * sin_tilt * 0.26);
         float u_plane = u_scr / persp_denom;
-        float v_plane = v_scr * (1.0 + (u_plane * sin_tilt) * 0.15);
+        float v_plane = v_scr * (1.0 + (u_plane * sin_tilt) * 0.26);
         vec2 q_front = tilt_dir * u_plane + perp_dir * v_plane;
 
         vec2 p_back = p + n3.xy * (R * 0.105);
@@ -378,8 +378,8 @@ void main() {
         float over = clamp(intensity - 1.0, 0.0, 0.5) * 2.0;
         float px_w = max(0.0034, 1.50 / max(78.0, R * cos_tilt));
 
-        vec4 front_disk = evaluateAstrolabePlane(q_front, px_w, time*0.34, power, over);
-        vec4 back_disk = quality >= 1 ? evaluateAstrolabePlane(q_back, px_w * 1.15, -time * 0.20, power, over) : vec4(0.0);
+        vec4 front_disk = evaluateAstrolabePlane(q_front, px_w, 0., power, over);
+        vec4 back_disk = quality >= 1 ? evaluateAstrolabePlane(q_back, px_w * 1.15, 1.7, power, over) : vec4(0.0);
 
         vec3 array_rgb = back_disk.rgb * (0.42 * (1.0 - front_disk.a * 0.75)) + front_disk.rgb;
         float array_alpha = clamp(front_disk.a + back_disk.a * 0.38, 0.0, 1.0) * visibility;
@@ -404,7 +404,7 @@ void main() {
             float ridge = clamp(dot(array_rgb,vec3(0.23,0.53,0.24)),0.,1.);
             float spec = pow(max(0.,cos(a*3.0-time*0.39)),10.);
             float stria = noise(q_front*15.+noise(q_front*6.)*2.);
-            float facets = abs(fract((a+time*0.02)*24./TAU)*2.-1.);
+            float facets = abs(fract((a+0.02)*24./TAU)*2.-1.);
             vec2 bend = q_front*(0.03*sheet*(stria-0.5)+band*0.056*(facets-0.5)+0.018*ridge);
             vec2 ref_uv = cam_uv + camera_axis*bend*R/(s_scale*source_size);
             vec3 behind = texture(camera_tex,clamp(ref_uv,0.002,0.998)).rgb;
@@ -424,28 +424,30 @@ void main() {
             // Expand toward the viewer when the palm faces the lens. Tilted
             // hands advect the plume along the projected palm normal only.
             vec2 axis = cast_direction.xy*camera_axis;
-            float head_on = smoothstep(0.36,0.96,abs(cast_direction.z));
+            float head_on = smoothstep(0.62,0.96,abs(cast_direction.z));
             axis *= 1.0-0.86*head_on;
             vec2 rel = (px-palm_px)/R;
-            float power_gain = min(1.0,0.38+power*0.92)*visibility*gain;
-            float reach = 0.78+0.72*power;
+            float power_gain = min(1.0,0.56+power*0.95)*visibility*gain;
+            float reach = 1.18+1.32*power;
             float closest = clamp(dot(rel,axis)/max(0.001,dot(axis,axis)),0.,reach);
             float dist = length(rel-axis*closest);
-            float spread = 0.60 + 0.40*head_on + 0.28*power;
+            float spread = 0.74 + 0.42*head_on + 0.52*power;
             if (dist < spread*1.32) {
                 float veil = 0., flash = 0., grains = 0.;
                 for (int layer=0; layer<4; ++layer) {
                     float seed = float(layer);
-                    float life = fract(time*(0.49+0.13*power)+seed*0.25);
+                    float life = fract(time*0.61+seed*0.25);
                     float weight = smoothstep(0.,0.22,life)*(1.-smoothstep(0.51,1.,life));
-                    float size = 0.17+life*spread;
+                    float size = 0.27+life*spread;
                     vec2 local = (rel-axis*life*reach)/size;
                     float rr = length(local);
                     if (rr > 1.20) continue;
                     vec2 drift = rot(seed*2.11+time*0.14)*local;
                     vec2 fog_uv = drift*2.0 + seed*6.4 + vec2(0.,time*0.38);
                     float cloud = fbm(fog_uv + noise(fog_uv*1.45)*0.72);
-                    float profile = weight*(1.-smoothstep(0.25,1.2,rr));
+                    float profile = weight*(1.-smoothstep(0.38,1.2,rr));
+                    float stream = abs(sin(atan(drift.y,drift.x)*6.+cloud*6.+life));
+                    profile *= 0.76+0.47*stream;
                     veil += profile*smoothstep(0.16,0.82,cloud);
                     float wave = abs(rr - 0.72 + (cloud-0.5)*0.26);
                     flash += exp(-wave*22.0)*profile;
@@ -463,9 +465,29 @@ void main() {
                 }
                 float halo = exp(-dot(rel,rel)*3.)*power_gain;
                 scatter = max(scatter,halo);
-                float opacity = 1.-exp(-1.08*veil*power_gain);
+                float opacity = 1.-exp(-1.47*veil*power_gain);
+                // A driven front with a dark ice core and wind-torn edges.
+                // Distort the room immediately behind the advancing crest.
+                vec2 flow = rel-axis*reach*0.35;
+                float depth = length(flow);
+                float plume = clamp(veil*0.65+flash*0.53,0.,1.)*power_gain;
+                float density = smoothstep(0.02,0.70,plume);
+                float vortex = atan(flow.y,flow.x);
+                float wisps = noise(vec2(22.*cos(vortex)+depth*2.,22.*sin(vortex)-time*1.7));
+                float burst = fract(time*0.91);
+                float front = depth-(0.32+1.26*burst)*(0.63+0.47*energy);
+                float curl = abs(front+0.38*(wisps-0.5));
+                float shock = exp(-curl*18.)*smoothstep(0.02,0.28,burst)*(1.-smoothstep(0.62,1.,burst));
+                shock *= power_gain*(0.12+0.88*energy)*smoothstep(0.,0.42,depth);
+                vec2 ref = cam_uv+flow*camera_axis*shock*0.095*R/(source_size*s_scale);
+                color=mix(color,texture(camera_tex,clamp(ref,0.002,0.998)).rgb,min(0.76,shock));
+                color=mix(color,deep,0.44*density);
+                color=mix(color,far_ice,0.32*shock);
+                flash += shock*(0.28+0.88*wisps);
                 color = bounce(color,middle,halo*0.98);
-                vec3 snow = mix(far_ice,frost_white,clamp(0.02+0.47*veil+0.46*flash,0.,1.));
+                vec3 snow = mix(deep,far_ice,0.42+0.58*wisps);
+                snow=mix(snow,middle,clamp((veil-0.50)*1.05+flash*0.5,0.,1.));
+                snow=mix(snow,frost_white,smoothstep(0.92,1.8,veil+flash+0.30*wisps));
                 color = mix(color,snow,opacity);
                 // Two shells of tapered, refracting crystal splinters. Each
                 // sector travels away from the palm at its own depth and speed.
@@ -473,36 +495,43 @@ void main() {
                     float h = float(j);
                     float n = 11.+5.*h;
                     vec2 v = rel-axis*reach*(0.32+0.31*h);
-                    float arc = atan(v.y,v.x)+h*0.21+PI;
+                    float shift = h*0.23;
+                    float arc = mod(atan(v.y,v.x)+PI+shift,TAU);
                     float id = floor(arc*n/TAU);
                     vec2 rnd = hash22(vec2(id,17.+h));
-                    float life = fract(time*(0.45+0.24*rnd.y+0.19*energy)+rnd.x);
-                    float theta = (id+0.5)*TAU/n-PI;
+                    float life = fract(time*(0.64+0.24*rnd.y)+rnd.x);
+                    float theta = (id+0.5)*TAU/n-PI-shift;
                     vec2 u = rot(theta)*v;
                     float growth = 0.60+0.56*life;
-                    float len = growth*(0.08+0.26*rnd.y)*(0.55+energy*0.70);
-                    float radial_pos = 0.30+life*(0.40+0.43*energy+0.21*h);
-                    float w = (0.012+0.041*rnd.x)*growth;
-                    vec2 ice = vec2((u.x-radial_pos)/len, (u.y-u.x*(rnd.x-0.5)*0.13)/w);
+                    float len = growth*(0.18+0.39*rnd.y)*(0.61+energy*0.81);
+                    float radial_pos = 0.30+life*(0.58+0.63*energy+0.21*h);
+                    float w = min(0.14*radial_pos,(0.029+0.062*rnd.x)*growth);
+                    vec2 ice = vec2((u.x-radial_pos)/len, (u.y-u.x*(rnd.x-0.5)*0.08)/w);
                     float d = abs(ice.y)+max(-ice.x*2.6,ice.x*1.4);
-                    float mask = (1.-smoothstep(0.78,1.04,d))*smoothstep(0.,0.24,life)*(1.-smoothstep(0.59,1.,life));
+                    float branch=abs(ice.y-0.43+ice.x*0.58)+abs(ice.x+0.13)*2.6;
+                    d=min(d,branch*1.95);
+                    float appear = smoothstep(0.,0.24,life)*(1.-smoothstep(0.59,1.,life));
+                    float mask = (1.-smoothstep(0.77,1.06,d))*appear;
+                    float trail = exp(-abs(ice.y)*2.3)*smoothstep(-1.65,-0.2,ice.x)*(1.-smoothstep(-0.26,0.12,ice.x));
+                    color = mix(color,middle,trail*appear*power_gain*0.39);
                     if (mask > 0.001) {
                         vec2 prism = vec2(-sin(theta),cos(theta))*sign(ice.y)*0.055;
                         vec3 sampled = texture(camera_tex,clamp(cam_uv+prism*camera_axis*R/(s_scale*source_size),0.002,0.998)).rgb;
                         float shine = pow(max(0.,1.-abs(ice.y)),8.);
                         float side = smoothstep(-0.12,0.05,ice.y);
-                        vec3 gem = mix(sampled*vec3(0.36,0.62,0.85),middle,0.13+0.58*side);
-                        gem = mix(gem,frost_white,min(1.,shine+0.72*smoothstep(0.60,0.86,d)+side*0.22));
+                        vec3 gem = mix(sampled*vec3(0.25,0.58,0.92),middle,0.11+0.59*side);
+                        gem += vec3(0.14,0.20,0.26)*step(0.08,ice.x-ice.y*0.39);
+                        gem = mix(gem,frost_white,min(1.,shine+0.41*smoothstep(0.60,0.86,d)+side*0.10));
                         color = mix(color,gem,mask*min(1.,power_gain));
                         bloom += middle*shine*mask*power_gain*0.52;
                     }
                 }
-                color = mix(color,frost_white,clamp((grains+flash*0.27)*power_gain,0.,0.93));
+                color = mix(color,frost_white,clamp((grains+flash*0.50)*power_gain,0.,0.93));
                 bloom += (middle*halo*0.24+frost_white*(grains+flash*0.38)*power_gain*0.36);
             }
         }
         if (silhouette.g > 0.0 || hand > 0.0) {
-            float frost = scatter * (0.16 + 0.39 * min(power, 1.0)) * silhouette.g;
+            float frost = scatter * (0.17 + 0.57 * min(power, 1.0)) * silhouette.g;
             vec3 lit_hand = bounce(plate * (1.-vec3(0.45,0.14,0.01)*frost), vec3(0.06,0.68,1.0), frost*1.4);
             float cover = mix(silhouette.g,hand,0.58) * (0.36 + 0.58 * silhouette.g);
             color = mix(color, lit_hand, cover * (0.62 + 0.38 * silhouette.g));
@@ -511,7 +540,7 @@ void main() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // MODE 2: Moon gate. A live centre and separately refracted perimeter panes
+    // MODE 2: Prismatic glass. A live centre and separately refracted perimeter panes
     // ═══════════════════════════════════════════════════════════════════════════
     if (mode == 2 && visibility > 0.001) {
         vec3 outside = color;
@@ -573,21 +602,6 @@ void main() {
                 reflected = mix(reflected*vec3(0.82,0.94,1.),sky,shade);
                 reflected += vec3(0.035,0.115,0.154)*pane*(1.+cos(arc*8.+mt*0.58));
                 reflected += vec3(0.55,0.89,1.)*(0.16*bevel+facet*0.59);
-                // A lunar crescent sits behind the reflected hands. The
-                // rippling return breaks into short strokes below the horizon.
-                vec2 moon = vec2((q.x+0.40-0.40*phase)/0.68,q.y+0.24-0.17*phase);
-                float mr = 0.166+phase*0.13;
-                float outer = length(moon)-mr;
-                float cut = length(moon-vec2(0.42,-0.23)*mr)-mr*0.91;
-                float crescent = (1.-smoothstep(-0.007,0.007,outer))*smoothstep(-0.006,0.006,cut);
-                float lunar = 0.72+0.26*exp(-abs(outer)*36.)+
-                    0.09*sin(54.*moon.x+sin(68.*moon.y))*cos(41.*moon.y+sin(75.*moon.x));
-                float aura = exp(-abs(outer)*10.);
-                float path = exp(-abs(moon.x+wave*0.052)*5.5)*water*max(0.,0.76-horizon);
-                float glitter = smoothstep(0.24,0.78,wave)*path;
-                reflected += vec3(0.48,0.76,1.)*(aura*0.28+path*0.32);
-                reflected = mix(reflected,vec3(1.,0.93,0.72)*mix(1.,lunar,crescent),max(crescent,glitter));
-                bloom += vec3(0.83,0.89,1.)*(0.47*crescent+glitter+0.11*facet)*visibility*(1.-hand);
                 reflected = clamp(reflected,0.,1.);
                 color = mix(color, reflected, inside * visibility);
             }
@@ -663,7 +677,7 @@ void main() {
                 float speed = length(obj_vel);
                 vec2 v_dir = (speed > 4.0) ? (obj_vel / speed) : normalize(vec2(1.0, -0.04));
                 vec2 v_ort = vec2(-v_dir.y, v_dir.x);
-                float stretch = clamp(speed / 650.0, 0.0, 0.18);
+                float stretch = kind == 1 ? min(speed / 5500.,0.045) : clamp(speed / 650.0, 0.0, 0.18);
 
                 vec2 u_raw = p / r;
                 float proj_par = dot(u_raw, v_dir);

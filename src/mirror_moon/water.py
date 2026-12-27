@@ -98,6 +98,8 @@ class Water:
         self.pinch_span = None
         self.pinch_base_radius = 0.075
         self.last_frame = None
+        self.last_single = None
+        self.single_lift = self.single_depth = None
 
     @staticmethod
     def camera(f):
@@ -310,6 +312,9 @@ class Water:
                     self.enabled, self.has_orb, self.owner = True, True, a.side
                     self.radius = 0.075
                     self.position, self.velocity = self.target(a, f), [0.0] * 3
+                    self.last_single = self.single_lift = self.single_depth = None
+                    self.last_pair = False
+                    self.transition_at = -1e9
                     self.aim_time = -1e9
                     self.armed = False
                     self.spawned_at = t
@@ -377,22 +382,49 @@ class Water:
             target = list(self.position)
             if self.scaling:
                 target = list(self.resize_target)
-            elif visible(a):
-                target = self.target(a, f)
-                # A tilted palm must not throw the ball sideways. Place the
-                # displayed centre directly over the observed hand in pixels.
+                self.last_single = self.single_lift = self.single_depth = None
+            elif fresh(a):
+                # A downward sweep of an already held orb is still motion.
+                # Keep the stricter gesture gates below for launching/resizing.
                 px, py = a.palm or a.wrist
-                depth = target[2]
-                k = self.camera(f) / depth
+                focal = self.camera(f)
+                estimate = self.target(a, f)[2]
+                if self.single_depth is None:
+                    self.single_depth = estimate
+                # Do not convert noisy palm tilt or a pose/hands-only switch
+                # into a simultaneous leap in screen height and diameter.
+                limit = self.single_depth * dt * 0.95
+                self.single_depth += max(
+                    -limit, min(limit, (estimate - self.single_depth) * (1.0 - math.exp(-dt * 6.0)))
+                )
+                k = focal / self.single_depth
                 lift = max(38.0, self.radius * k * 1.90, a.palm_scale * 1.65)
-                lift = min(lift, max(0.0, py - self.radius * k * 0.65))
-                target[:2] = [(px - f.width / 2) / k, (py - lift - f.height / 2) / k]
+                if self.single_lift is None:
+                    self.single_lift = lift
+                change = (lift - self.single_lift) * (1.0 - math.exp(-dt * 7.0))
+                cap = dt * max(85.0, self.single_lift * 0.85)
+                self.single_lift += max(-cap, min(cap, change))
+                y = max(min(py, self.radius * k * 0.65), py - self.single_lift)
+                target = [(px - f.width / 2) / k, (y - f.height / 2) / k, self.single_depth]
+                self.last_single = (t, a.pose_wrist or a.wrist, px, y)
+            elif self.last_single and a.tracked and a.pose_wrist is not None and a.wrist_confidence >= 0.60:
+                # A short bridge moves only the image. It cannot arm or fire.
+                stamp, wrist, x, y = self.last_single
+                if 0 < t - stamp <= 0.18 and distance(wrist, a.pose_wrist) < 0.70 * f.scale:
+                    k = self.camera(f) / self.single_depth
+                    target = [
+                        (x + a.pose_wrist[0] - wrist[0] - f.width / 2) / k,
+                        (y + a.pose_wrist[1] - wrist[1] - f.height / 2) / k,
+                        self.single_depth,
+                    ]
             # Fast tracking filter; separate handoff easing, no second spring.
             if self.scaling != self.last_pair:
                 self.transition_at = t
                 self.last_pair = self.scaling
-            rate = 18.0 if t - self.transition_at < 0.14 else 46.0
+            rate = 18.0 if t - self.transition_at < 0.14 else 46.0 if self.scaling else 82.0
             alpha = 1.0 - math.exp(-rate * dt)
+            if t == self.spawned_at:
+                alpha = 1.0
             for i in range(3):
                 delta = (target[i] - self.position[i]) * alpha
                 self.position[i] += delta
