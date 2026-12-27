@@ -49,13 +49,13 @@ def sample(elapsed, now, frame_id, mode="circle"):
         phase = elapsed % 10.0
         rw = (830.0 + 30 * math.sin(phase * 2), 340.0)
         lw = (420.0, 340.0)
-        shape = Shape.FIST if 0.45 < phase < 0.95 else Shape.OPEN
+        shape = Shape.FIST if 0.45 < phase < 0.95 or 4.65 < phase < 5.50 else Shape.OPEN
         normal_left = normal_right = (0.0, 0.0, -1.0)
         if 2.5 < phase < 3.6:
             lw = (710.0, 340.0)
             normal_left, normal_right = (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)
         elif 3.6 <= phase < 4.8:
-            lw = (790.0, 340.0)
+            lw = (360.0, 340.0)
         elif 7.0 < phase < 7.5:
             gap = max(10.0, 180.0 - (phase - 7) * 650)
             lw, rw = (640 - gap, 340.0), (640 + gap, 340.0)
@@ -65,6 +65,7 @@ def sample(elapsed, now, frame_id, mode="circle"):
                 arms[0],
                 wrist=lw,
                 palm=lw,
+                hand_valid=2.15 < phase < 3.85 or phase >= 6.5,
                 shape=Shape.OPEN,
                 normal=normal_left,
                 palm_scale=60,
@@ -76,7 +77,7 @@ def sample(elapsed, now, frame_id, mode="circle"):
         )
     elif mode == "fire":
         phase = elapsed % 10.0
-        shape = Shape.FIST if 0.9 < phase < 3.15 or 7.0 < phase < 7.5 else Shape.OPEN
+        shape = Shape.FIST if 0.9 < phase < 1.40 or 7.0 < phase < 7.5 else Shape.OPEN
         arms = tuple(
             replace(
                 a,

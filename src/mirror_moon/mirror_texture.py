@@ -79,7 +79,8 @@ def mirror_texture(rgb, center, radius, angle, folded, body_scale=120.0, timesta
     height = int(np.clip(round(r * 2.0 * MIRROR_ASPECT), 8, 768))
     x, y = np.meshgrid(np.linspace(-1, 1, width, dtype="f4"), np.linspace(-1, 1, height, dtype="f4"))
     sdf = np.maximum(np.maximum(np.abs(x) - 1, np.abs(y) - 1), (np.abs(x) + np.abs(y) - 1.68) * 0.70710678)
-    u, v = x * 0.5 + 0.5, y * 0.5 + 0.5
+    lens = 0.465 + 0.012 * (x * x + y * y)
+    u, v = 0.5 - x * lens, 0.5 + y * lens
     facet = np.zeros_like(x)
     t = timestamp % 4096
     if folded:
@@ -111,18 +112,10 @@ def mirror_texture(rgb, center, radius, angle, folded, body_scale=120.0, timesta
         )
         channels.append(sample.astype("f4") / 255.0)
     reflected = np.stack(channels, axis=-1)
-    # Pure obsidian-silver & moonlit-sapphire crystal glass reflection
-    reflected = reflected * (0.86, 0.93, 1.05) + (0.015, 0.032, 0.065)
-    vignette = _smoothstep(0.32, 0.98, norm)
-    reflected *= 1.0 - vignette[:, :, None] * 0.22
-    phase = np.arctan2(y, x) * 24 + t * 0.4
-    astral_etch = _smoothstep(0.45, 0.95, 0.5 + 0.5 * np.cos(phase)) * bevel
-    sweep_pos = x * 0.65 + y * 0.75 - np.sin(t * 0.7) * 0.35
-    sweep = np.exp(-((sweep_pos * 5.2) ** 2)) * 0.15
-    sweep += np.exp(-(((sweep_pos - 0.16) * 14) ** 2)) * 0.22
-    reflected += astral_etch[:, :, None] * np.array((0.88, 0.78, 0.58)) * 0.32
-    reflected += (sweep + bevel * 0.22)[:, :, None] * np.array((0.78, 0.88, 0.98))
-    reflected += facet[:, :, None] * np.array((0.82, 0.92, 1.00))
+    reflected = reflected * (0.94, 0.98, 1.0) + (0.010, 0.017, 0.025)
+    vignette = _smoothstep(0.45, 1.14, norm)
+    reflected *= 1.0 - vignette[:, :, None] * 0.12
+    reflected += (0.13 * bevel + facet * 0.54)[:, :, None] * np.array((0.80, 0.92, 1.0))
     result = (np.clip(reflected, 0, 1) * 255).astype("uint8")
     result.flags.writeable = False
     return result

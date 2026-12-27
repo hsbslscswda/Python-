@@ -57,20 +57,12 @@ def test_missing_input_gap_cannot_finish_downward_exit(kind):
     assert view.state not in ("CLOSING", "OFF", "IDLE")
 
 
-def test_partial_fist_pauses_without_erasing_observed_unlock_or_counting_time():
+def test_partial_fist_alone_never_arms_a_flame():
     fire = Fire()
-    fire.update(hand_frame(0))
-    for i in range(1, 11):
-        fire.update(hand_frame(i * 0.1, Shape.FIST, None))
-    accumulated = fire.hands["left"].unlock_seconds
-    for i in range(11, 22):
+    for i in range(25):
         f = hand_frame(i * 0.1, Shape.FIST, None)
-        fire.update(replace(f, arms=(replace(f.arms[0], openness=0.28), f.arms[1])))
-        assert fire.hands["left"].unlock_seconds == accumulated
-        assert not fire.hands["left"].unlocked
-    fire.update(hand_frame(2.2, Shape.FIST, None))
-    assert fire.hands["left"].unlock_seconds == accumulated
-    assert not fire.hands["right"].unlocked
+        fire.update(replace(f, arms=(replace(f.arms[0], openness=0.31), f.arms[1])))
+        assert not fire.hands["left"].unlocked and not fire.hands["right"].unlocked
 
 
 @pytest.mark.parametrize("radius", [0.075, 0.35])
@@ -139,45 +131,23 @@ def test_water_wide_scaling_never_snaps_to_single_hand_or_oscillates():
     assert all(abs(cx - 640.0) < 48.0 for cx in centers_x[-10:])
 
 
-def test_water_palm_forward_and_sideways_launch_translate_horizontally():
+@pytest.mark.parametrize("nx", [-0.65, 0.0, 0.65])
+def test_water_freezes_open_palm_aim_and_reaches_visible_target(nx):
     w = water_ball()
-    for i in range(6):
-        t = 0.6 + i * 0.05
-        f = hand_frame(t, Shape.OPEN, None, valid=True)
-        a = replace(
-            f.arms[0],
-            shoulder=(420.0, 260.0),
-            elbow=(510.0, 300.0),
-            wrist=(680.0, 300.0),
-            palm=(700.0, 300.0),
-            normal=(0.75, -0.10, -0.65),
-            upper_valid=True,
-            tracked=True,
-        )
-        bx = 520.0 if i == 0 else 665.0
-        b = replace(
-            f.arms[1],
-            shoulder=(400.0, 265.0),
-            elbow=(520.0, 320.0),
-            wrist=(bx, 308.0),
-            palm=None,
-            hand_valid=False,
-            upper_valid=True,
-            tracked=True,
-        )
-        _, events = w.update(replace(f, arms=(a, b)))
-    assert len(w.shots) == 1
-    shot = w.shots[0]
-    assert shot.velocity[0] > 2.5
-    assert abs(shot.velocity[1]) < 0.45
-
-    w2 = water_ball()
-    f0 = hand_frame(0.6, Shape.OPEN, None, valid=True, normal=(0.0, -1.0, 0.0))
-    w2.update(f0)
-    center, scale = w2.project(w2.position, f0)
-    w2._launch_orb(f0.arms[0], center, scale, 0.6, f0)
-    shot2 = w2.shots[-1]
-    assert abs(shot2.velocity[1]) < 0.45 and (shot2.velocity[0] ** 2 + shot2.velocity[2] ** 2) ** 0.5 > 4.0
+    hits = []
+    for i in range(45):
+        shape = Shape.OPEN if i < 14 else Shape.FIST
+        normal = (nx, 0.0, -0.76) if shape == Shape.OPEN else (-1.0, 0.0, 0.0)
+        f = hand_frame(0.6 + i * 0.05, shape, None, valid=True, normal=normal)
+        _, events = w.update(f)
+        hits += [e[1][0] for e in events if e[0] == "water_hit"]
+    assert len(hits) == 1
+    x, y = hits[0]
+    assert 0 < x < f.width and y == pytest.approx(f.height / 2, abs=1)
+    if nx == 0:
+        assert x == pytest.approx(f.width / 2, abs=1)
+    else:
+        assert (x - f.width / 2) * nx > 0
 
 
 def test_water_never_auto_respawns_after_launch_or_relaxed_other_hand():

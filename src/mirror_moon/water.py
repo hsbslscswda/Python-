@@ -1,4 +1,4 @@
-"""Persistent water, damped spring following and bounded 3D ballistic visual simulation.
+"""Persistent water, direct palm following and bounded 3D ballistic visual simulation.
 
 Monocular metric scale, palm offset and other-person collision are estimates, not measured depth.
 """
@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from .config import DEFAULTS
 from .domain import EffectObject, Shape, SpellView
-from .geometry import Hold, arm_lowered, both_arms_dropped_out, distance, segment_distance
+from .geometry import Hold, arm_lowered, both_arms_dropped_out, distance
 
 
 def fresh(a):
@@ -88,17 +88,15 @@ class Water:
         self.last_t = None
         self.spawned_at = -1e9
         self.recall_at = self.grip_cooldown = self.reopen_cooldown = -1e9
-        self.grip_far, self.seed = True, 0
+        self.seed = 0
+        self.aim = (0.0, 0.0)
+        self.aim_time = self.transition_at = -1e9
+        self.armed = self.last_pair = False
         self.scaling = False
         self.scaling_grace_until = -1e9
-        self.scale_blend = 0.0
         self.resize_target = None
         self.pinch_span = None
         self.pinch_base_radius = 0.075
-        self.hand_seen = {"left": -1e9, "right": -1e9}
-        self.last_b_wrist = None
-        self.last_b_d = 99.0
-        self.last_projection = (0.0, 0.0)
         self.last_frame = None
 
     @staticmethod
@@ -118,7 +116,7 @@ class Water:
         for side in list(self.fist_times):
             self.fist_times[side] += delta
         self.hold.clear()
-        self.grip_far = True
+        self.armed = False
         self.pinch_span = None
         self.clap.previous = None
         self.clap.approach_until = -1e9
@@ -152,29 +150,37 @@ class Water:
             depth,
         ]
 
+    def _remember_aim(self, a, t, dt):
+        # Freeze the last *open* palm, not the unstable normal of a clenched fist.
+        nx, ny, nz = a.normal or (0.0, 0.0, -1.0)
+        if nz > 0:
+            nx, ny = -nx, -ny
+        # An upturned holding hand also casts toward the lens.
+        if abs(ny) > 0.72 or abs(nz) < 0.18:
+            nx, ny = 0.0, 0.0
+
+        def axis(v):
+            return math.copysign(max(0.0, abs(v) - 0.22), v)
+
+        aim = (axis(nx), axis(ny))
+        k = 1.0 if t - self.aim_time > 0.3 else 1.0 - math.exp(-dt * 15)
+        self.aim = tuple(v + (x - v) * k for v, x in zip(self.aim, aim))
+        self.aim_time = t
+
     def _aim_direction(self, a, f):
-        """Estimate a horizontal launch direction from observed forearm, fingers and palm."""
-        normal = a.normal or (0.0, 0.0, -1.0)
-        pa = a.palm or a.wrist
-        fore_dx = fore_dy = 0.0
-        if f is not None and (a.upper_valid or a.tracked) and distance(a.elbow, pa) > 12.0:
-            s = max(40.0, f.scale)
-            fore_dx = (pa[0] - a.elbow[0]) / s
-            fore_dy = (pa[1] - a.elbow[1]) / s
-        finger_dx = 0.0
-        if a.landmarks and len(a.landmarks) > 9:
-            finger_dx = (a.landmarks[9][0] - a.landmarks[0][0]) / max(18.0, a.palm_scale)
-
-        if abs(fore_dx) > 0.26 or abs(finger_dx) > 0.36:
-            aim_x = max(-0.92, min(0.92, fore_dx * 0.82 + finger_dx * 0.32 + normal[0] * 0.20))
-        else:
-            aim_x = max(-0.68, min(0.68, normal[0] * 0.55 + fore_dx * 0.45))
-
-        # Keep vertical launch trajectory flat (linear translation / 平移) rather than shooting up when palm is up!
-        aim_y = max(-0.08, min(0.08, fore_dy * 0.14))
-        aim_z = -math.sqrt(max(0.18, 1.0 - min(0.82, aim_x * aim_x + aim_y * aim_y)))
-        norm = math.sqrt(aim_x * aim_x + aim_y * aim_y + aim_z * aim_z) or 1.0
-        return (aim_x / norm, aim_y / norm, aim_z / norm)
+        # Aim at a point on the near plane. Pure -Z from an off-axis hand would
+        # travel out the side of the frame under perspective projection.
+        origin = self.position
+        z = max(0.30, origin[2])
+        dx, dy = self.aim
+        if f is None:
+            return (0.0, 0.0, -1.0)
+        focal = self.camera(f)
+        dest_x = max(-0.46, min(0.46, dx * 0.85)) * f.width
+        dest_y = max(-0.44, min(0.44, dy * 0.95)) * f.height
+        ray = [dest_x * 0.25 / focal - origin[0], dest_y * 0.25 / focal - origin[1], 0.25 - z]
+        length = math.hypot(*ray)
+        return tuple(v / length for v in ray)
 
     def _observe_release(self, f, cooling):
         # A clenched hand seen during cooldown must visibly relax before it
@@ -201,12 +207,11 @@ class Water:
 
     def _launch_orb(self, a, center, scale, t, f=None):
         ref_f = f or self.last_frame
+        self.position[:2] = [(center[0] - ref_f.width / 2) / scale, (center[1] - ref_f.height / 2) / scale]
         direction = self._aim_direction(a, ref_f)
         velocity = [d * self.cfg.water_launch_speed for d in direction]
         self.seed += 1
-        # Convert the exact displayed lift back to world space: resizing must not snap at release.
-        lift = max(20.0, self.radius * scale * 1.25) / max(1.0, scale)
-        spawn_pos = [self.position[0], self.position[1] - lift, self.position[2]]
+        spawn_pos = self.position.copy()
         self.shots.append(Shot(spawn_pos, velocity, self.radius, t, self.seed))
         self.shots = self.shots[-8:]
         # Once launched, the orb flies away and does NOT auto-respawn in place after 0.85s!
@@ -216,13 +221,12 @@ class Water:
         self._observe_release(ref_f, cooling=True)
         self.grip_cooldown = t + 0.75
         self.reopen_cooldown = t + self.cfg.water_reopen_cooldown
-        self.grip_far = False
+        self.armed = False
         self.fists.clear()
         self.fist_times.clear()
         self.pinch_span = None
         self.scaling = False
         self.scaling_grace_until = -1e9
-        self.scale_blend = 0.0
         self.hold.clear()
         self.resize_target = None
         return ("water_launch", (center,), 1.0)
@@ -231,16 +235,12 @@ class Water:
         self.last_frame = f
         t, events = f.timestamp, []
         dt = min(0.20, max(0.0, t - self.last_t)) if self.last_t is not None else 0.0
-        if self.last_t is not None and t - self.last_t > 0.5:
+        if self.last_t is not None and t - self.last_t > self.cfg.max_gap:
             self.hold.clear()
-            self.grip_far = True
-            self.pinch_span = None
+            self.armed = False
             self.scaling_grace_until = -1e9
             self.clap.previous = None
         self.last_t = t
-        for arm in f.arms:
-            if fresh(arm):
-                self.hand_seen[arm.side] = t
         if not self.has_orb:
             self._observe_release(f, t < self.reopen_cooldown)
         if self.enabled and self.clap.update(f):
@@ -255,7 +255,6 @@ class Water:
             self.pinch_span = None
             self.scaling = False
             self.scaling_grace_until = -1e9
-            self.scale_blend = 0.0
             self.reopen_cooldown = t + self.cfg.water_reopen_cooldown
             return SpellView(mode="water", state="OFF", hint="水球已拍散；握拳再摊开重新召唤"), [
                 ("water_close", (), 0.0)
@@ -267,7 +266,7 @@ class Water:
             self._observe_release(f, cooling=True)
             if self.has_orb:
                 center, scale = self.project(self.position, f)
-                lev_center = (center[0], center[1] - max(20.0, self.radius * scale * 1.25))
+                lev_center = center
                 self.seed += 1
                 self.splashes.append((t, lev_center, max(45.0, self.radius * scale * 1.45), self.seed))
             self.enabled = False
@@ -279,7 +278,6 @@ class Water:
             self.pinch_span = None
             self.scaling = False
             self.scaling_grace_until = -1e9
-            self.scale_blend = 0.0
             self.reopen_cooldown = t + self.cfg.water_reopen_cooldown
             events.append(("water_close", (), 0.0))
 
@@ -312,13 +310,13 @@ class Water:
                     self.enabled, self.has_orb, self.owner = True, True, a.side
                     self.radius = 0.075
                     self.position, self.velocity = self.target(a, f), [0.0] * 3
-                    self.grip_far = True
+                    self.aim_time = -1e9
+                    self.armed = False
                     self.spawned_at = t
                     self.pinch_span = None
                     self.pinch_base_radius = 0.075
                     self.scaling = False
                     self.scaling_grace_until = -1e9
-                    self.scale_blend = 0.0
                     self.recall_at = -1e9
                     self.fists.clear()
                     self.fist_times.clear()
@@ -338,195 +336,106 @@ class Water:
                 hint=self._summon_hint(t),
             ), events
         a, b = f.arm(self.owner), f.arm("right" if self.owner == "left" else "left")
-        target = self.target(a, f) if fresh(a) else list(self.position)
         held = self.has_orb and t >= self.recall_at
-        raw_center, scale = self.project(self.position, f)
-        lev_offset_px = max(20.0, self.radius * scale * 1.25)
-        center = (raw_center[0], raw_center[1] - lev_offset_px)
+
+        def visible(arm):
+            return fresh(arm) and not (f.valid and arm_lowered(arm, f))
+
+        def open_hand(arm):
+            return visible(arm) and arm.shape in (Shape.OPEN, Shape.PINCH)
+
+        # Acquire a pair once. Track the palms until one really leaves, without
+        # retesting the ball-to-hand distance as the user changes the radius.
+        was_pair = self.pinch_span is not None
+        pair = held and open_hand(a) and open_hand(b)
+        if held and was_pair:
+            pair = all(visible(h) and h.shape not in (Shape.FIST, Shape.UNKNOWN) for h in (a, b))
+        ready = self.hold.ready("resize", pair, t, 0.08)
         self.scaling = False
-
-        def available(arm):
-            return fresh(arm) or (
-                (
-                    (arm.upper_valid or arm.tracked)
-                    and f.valid
-                    and arm.wrist_confidence >= 0.55
-                    and not arm_lowered(arm, f)
-                )
-                or (arm.side == b.side and t - self.hand_seen[b.side] < 0.35 and self.last_b_d < 0.44)
-            )
-
-        if fresh(b):
-            self.last_b_wrist = b.palm or b.wrist
-        b_pt = (
-            (b.palm or b.wrist)
-            if (b.hand_valid or b.upper_valid or b.tracked)
-            else (self.last_b_wrist or b.wrist)
-        )
-        pa = a.palm or a.wrist
-        s_norm = max(1.0, f.scale)
-        b_candidates = [b_pt]
-        if b.wrist and b.wrist != b_pt:
-            b_candidates.append(b.wrist)
-        d_fore = min(
-            (
-                segment_distance(pt, a.elbow, a.wrist)[0]
-                if (a.upper_valid or a.tracked) and distance(a.elbow, a.wrist) > 8.0
-                else distance(pa, pt)
-            )
-            for pt in b_candidates
-        )
-        d_wrist = min(distance(a.wrist, pt) for pt in b_candidates)
-        d_palm = min(distance(pa, pt) for pt in b_candidates)
-        d = min(d_fore, d_wrist, d_palm) / s_norm
-        if fresh(b) or b.upper_valid or b.tracked:
-            self.last_b_d = d
-
-        # Smooth two-hand scaling with hysteresis:
-        # 1. Entry requires both hands OPEN/PINCH (never OTHER/FIST) and not lowered.
-        # 2. Once scaling is active (pinch_span is not None), a 0.22s continuity grace tolerates brief OTHER shape flicker,
-        #    and the orb anchors smoothly at the 50/50 midpoint between both hands without snapping or oscillating!
-        not_lowered_b = not (f.valid and arm_lowered(b, f))
-        not_lowered_a = not (f.valid and arm_lowered(a, f))
-        palm_span_norm = distance(pa, b_pt) / s_norm
-        entry_shapes_ok = a.shape in (Shape.OPEN, Shape.PINCH) and b.shape in (Shape.OPEN, Shape.PINCH)
-        continue_shapes_ok = (
-            self.pinch_span is not None
-            and t <= self.scaling_grace_until
-            and a.shape in (Shape.OPEN, Shape.PINCH, Shape.OTHER)
-            and b.shape in (Shape.OPEN, Shape.PINCH, Shape.OTHER)
-        )
-        second_hand_scaling_ok = (
-            held
-            and fresh(a)
-            and fresh(b)
-            and not_lowered_a
-            and not_lowered_b
-            and (entry_shapes_ok or continue_shapes_ok)
-            and palm_span_norm >= (0.18 if self.pinch_span is not None else 0.22)
-        )
-        resize_ready = self.hold.ready("resize", second_hand_scaling_ok, t, 0.10) or (
-            self.pinch_span is not None and t <= self.scaling_grace_until and second_hand_scaling_ok
-        )
-        if resize_ready:
-            pb = b.palm or b.wrist
-            spacing = distance(pa, pb)
-            midpoint = ((pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2)
-            min_spacing = max(self.radius * scale * 0.55, f.scale * 0.22)
-            entry_center_ok = self.pinch_span is not None or distance(midpoint, raw_center) < max(
-                self.radius * scale * 2.60, f.scale * 1.45
-            )
-            if spacing > min_spacing and entry_center_ok:
-                if self.pinch_span is None:
-                    self.pinch_span = max(spacing, 36.0)
-                    self.pinch_base_radius = self.radius
-                if entry_shapes_ok:
-                    self.scaling_grace_until = t + 0.22
-                self.scale_blend = min(
-                    1.0, self.scale_blend + (1.0 - self.scale_blend) * min(1.0, dt * 14.0 + 0.35)
-                )
-                span_ratio = (spacing / self.pinch_span) ** 1.18
-                desired = max(0.045, min(0.58, self.pinch_base_radius * span_ratio))
-                self.radius += (desired - self.radius) * (1 - math.exp(-dt * 11.0))
-                mid_target = self._resize_midpoint(a, b, f)
-                self.resize_target = mid_target
-                target = [x + (m - x) * self.scale_blend for x, m in zip(target, mid_target)]
-                self.scaling = True
-            elif t > self.scaling_grace_until:
-                self.pinch_span = None
-        elif t > self.scaling_grace_until:
-            self.pinch_span = None
-
-        # A brief missing/UNKNOWN observation holds the last measured midpoint; never snap to the owner.
-        if (
-            not self.scaling
-            and held
-            and self.pinch_span is not None
-            and t <= self.scaling_grace_until
-            and self.resize_target is not None
-            and not_lowered_a
-            and not_lowered_b
-            and not any(fresh(h) and h.shape == Shape.FIST for h in (a, b))
-        ):
-            target = list(self.resize_target)
+        if pair and (was_pair or ready):
+            span = distance(a.palm or a.wrist, b.palm or b.wrist)
+            if not was_pair:
+                self.pinch_span = max(span, 36.0)
+                self.pinch_base_radius = self.radius
+            self.scaling_grace_until = t + 0.22
+            self.resize_target = self._resize_midpoint(a, b, f)
+            ratio = span / self.pinch_span
+            desired = max(0.045, min(0.58, self.pinch_base_radius * ratio**1.18))
+            self.radius += (desired - self.radius) * (1 - math.exp(-dt * 24))
             self.scaling = True
-        if not self.scaling and held and fresh(a) and fresh(b) and self.scale_blend > 0.01:
-            self.scale_blend = max(0.0, self.scale_blend - dt * 5.0)
-            mid_target = self._resize_midpoint(a, b, f)
-            target = [x + (m - x) * self.scale_blend for x, m in zip(target, mid_target)]
-        elif not self.scaling:
-            self.scale_blend = 0.0
-
-        if held and available(a) and available(b):
-            if d > 0.36:
-                self.grip_far = True
-            palm_sep = d_palm / s_norm
-            opposed_normals = (
-                a.normal is not None
-                and b.normal is not None
-                and sum(x * y for x, y in zip(a.normal, b.normal)) < -0.35
-            )
-            wrist_or_forearm_tap = min(d_fore, d_wrist) / s_norm < 0.38 and (
-                d_palm >= min(d_fore, d_wrist) * 0.95 or not self.scaling
-            )
-            actively_opposed_resize = (
-                opposed_normals
-                and palm_sep > 0.24
-                and d > 0.24
-                and (self.scaling or not wrist_or_forearm_tap)
-            )
-            support_fist_push = fresh(b) and b.shape == Shape.FIST and d < 0.50
-            palm_forward_or_sideways = a.normal is not None and (
-                abs(a.normal[2]) > 0.42 or abs(a.normal[0]) > 0.42
-            )
-            tap_threshold = 0.42 if palm_forward_or_sideways else 0.38
-            grip = (
-                (self.grip_far and d < tap_threshold and not actively_opposed_resize) or support_fist_push
-            ) and t > self.grip_cooldown
-            if self.hold.ready("launch", grip, t, self.cfg.water_grip_hold):
-                events.append(self._launch_orb(a, center, scale, t, f))
-                held = False
+        elif held and was_pair and t <= self.scaling_grace_until:
+            self.scaling = True
         else:
-            self.hold.ready("launch", False, t, self.cfg.water_grip_hold)
-            if not available(b):
-                # Keep grip_far armed when second hand is out of view so bringing it in to tap wrist always works!
-                self.grip_far = True
+            self.pinch_span = None
+            self.resize_target = None
+            # Only an established two-hand gesture grants the remaining palm ownership.
+            if held and was_pair and not visible(a) and open_hand(b):
+                a, b = b, a
+                self.owner = a.side
 
-        # Additional effortless single-hand launch: deliberate fist-compress after water ball is held steady
-        if (
-            held
-            and fresh(a)
+        if held:
+            target = list(self.position)
+            if self.scaling:
+                target = list(self.resize_target)
+            elif visible(a):
+                target = self.target(a, f)
+                # A tilted palm must not throw the ball sideways. Place the
+                # displayed centre directly over the observed hand in pixels.
+                px, py = a.palm or a.wrist
+                depth = target[2]
+                k = self.camera(f) / depth
+                lift = max(38.0, self.radius * k * 1.90, a.palm_scale * 1.65)
+                lift = min(lift, max(0.0, py - self.radius * k * 0.65))
+                target[:2] = [(px - f.width / 2) / k, (py - lift - f.height / 2) / k]
+            # Fast tracking filter; separate handoff easing, no second spring.
+            if self.scaling != self.last_pair:
+                self.transition_at = t
+                self.last_pair = self.scaling
+            rate = 18.0 if t - self.transition_at < 0.14 else 46.0
+            alpha = 1.0 - math.exp(-rate * dt)
+            for i in range(3):
+                delta = (target[i] - self.position[i]) * alpha
+                self.position[i] += delta
+                self.velocity[i] = delta / max(dt, 0.008)
+
+        # Approaching a wrist, posing or squeezing with both hands never launches.
+        # A fresh solo open palm must precede an unbroken, fully closed fist.
+        solo = held and not self.scaling and not pair and visible(a)
+        if not solo or was_pair:
+            self.armed = False
+        if self.hold.ready("solo", solo and a.shape == Shape.OPEN, t, 0.12):
+            self.armed = True
+        if solo and a.shape == Shape.OPEN:
+            self._remember_aim(a, t, dt)
+        fist = (
+            solo
+            and self.armed
             and a.shape == Shape.FIST
-            and (a.openness is None or a.openness < 0.22)
-            and t - self.spawned_at > 0.55
+            and (a.openness is None or a.openness < 0.18)
+            and t - self.spawned_at >= 0.50
             and t > self.grip_cooldown
-        ):
-            if self.hold.ready("fist_launch", True, t, 0.16):
-                events.append(self._launch_orb(a, center, scale, t, f))
-                held = False
-        else:
-            self.hold.ready("fist_launch", False, t, 0.16)
+        )
+        if not fist and t - self.aim_time > 0.32:
+            self.armed = False
+        firing = self.hold.ready("fist_launch", fist, t, self.cfg.water_launch_hold)
+        if firing:
+            center, scale = self.project(self.position, f)
+            events.append(self._launch_orb(a, center, scale, t, f))
+            self.armed = held = False
 
         previous_positions = {id(shot): list(shot.position) for shot in self.shots}
         steps = max(1, math.ceil(dt / (1 / 90)))
         step = dt / steps
         for _ in range(steps):
-            if held:
-                for i in range(3):
-                    acc = (target[i] - self.position[i]) * self.cfg.water_spring - self.velocity[
-                        i
-                    ] * self.cfg.water_damping
-                    self.velocity[i] += acc * step
-                    self.position[i] += self.velocity[i] * step
             for shot in self.shots:
+                if shot.born == t:
+                    continue
                 shot.velocity[1] += self.cfg.water_gravity * step
                 for i in range(3):
                     shot.position[i] += shot.velocity[i] * step
         objects = []
         if held:
-            raw_center, scale = self.project(self.position, f)
-            lev_offset_px = max(20.0, self.radius * scale * 1.25)
-            center = (raw_center[0], raw_center[1] - lev_offset_px)
+            center, scale = self.project(self.position, f)
             objects.append(
                 EffectObject(
                     1,
@@ -579,7 +488,14 @@ class Water:
                         center,
                         shot.radius * scale,
                         t - shot.born,
-                        velocity=(shot.velocity[0] * scale, shot.velocity[1] * scale),
+                        velocity=tuple(
+                            (
+                                shot.velocity[j]
+                                - shot.velocity[2] * shot.position[j] / max(0.25, shot.position[2])
+                            )
+                            * scale
+                            for j in (0, 1)
+                        ),
                         depth=shot.position[2],
                         seed=shot.seed,
                     )
@@ -588,8 +504,17 @@ class Water:
         self.splashes = [s for s in self.splashes if t - s[0] < 1.1][-8:]
         for stamp, center, radius, seed in self.splashes:
             objects.append(EffectObject(3, center, radius, t - stamp, seed=seed))
-        proj_c, proj_s = self.project(self.position, f)
-        lev_c = (proj_c[0], proj_c[1] - max(20.0, self.radius * proj_s * 1.25))
+        lev_c, proj_s = self.project(self.position, f)
+        hint = self._summon_hint(t)
+        if held:
+            hint = (
+                "双掌取中 · 拉开放大，靠近缩小，移开一手交给另一手"
+                if self.scaling
+                else "双手摊开缩放 · 单手握紧 0.45 秒发射，松手取消"
+            )
+            if fist:
+                left = max(0.0, self.cfg.water_launch_hold - (t - self.hold.starts["fist_launch"]))
+                hint = f"发射倒计时 {left:.2f} 秒 · 现在松开可取消"
         return SpellView(
             mode="water",
             state="SCALING" if self.scaling else "HELD" if held else "FLYING",
@@ -599,10 +524,6 @@ class Water:
             radius=self.radius * proj_s,
             caster=self.owner,
             objects=tuple(objects[-12:]),
-            hint=(
-                "水球悬浮掌心之上；双掌对称夹球可缩放；掌向前/侧身搭腕或握拳发射；拍掌或双臂垂下收起"
-                if held
-                else self._summon_hint(t)
-            ),
+            hint=hint,
             quality="水球持续保留；大开合或暂时遮挡不会消失",
         ), events

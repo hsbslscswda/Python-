@@ -10,8 +10,6 @@ uniform vec2 viewport;
 uniform vec2 source_size;
 uniform vec2 center;
 uniform vec2 palm;
-uniform vec2 chest;
-uniform float shoulder;
 uniform float radius;
 uniform float time;
 uniform float visibility;
@@ -338,32 +336,23 @@ void main() {
 
     vec3 color = texture(camera_tex, clamp(cam_uv + refract_offset * (1.0 - hand), vec2(0.001), vec2(0.999))).rgb;
     vec3 bloom = vec3(0.0);
-    float shoulder_px = max(45.0, shoulder * s_scale);
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // MODE 0: ICE MAGIC (冰魔法 — 100% 保留 v0.4.3 完整结构布局 + 3D 侧身正对跟随 + 真实通透冰川深浅色阶)
+    // MODE 0: Body-anchored ice and palm-centred volumetric mist
     // ═══════════════════════════════════════════════════════════════════════════
     if (mode == 0 && visibility > 0.01 && radius > 1.0) {
         vec2 base_center_px = map_point(center);
         vec2 palm_px = map_point(palm);
-        vec2 chest_px = map_point(chest);
-        float R = min(radius * s_scale, viewport.y * 0.44);
-
-        float mir_sign = mirrored == 1 ? -1.0 : 1.0;
-        vec2 arm_reach = (palm_px - chest_px) / max(60.0, shoulder_px * 1.35);
-        // Full 3D torso-frontal alignment: tilts in 3D perspective up to +-60 deg so the magic circle stays perpendicular to the caster's chest front even when turning sideways!
-        // Torso yaw owns the disk normal; casting-hand reach owns the attack direction below.
-        float yaw_angle = clamp(body_yaw * mir_sign, -1.08, 1.08);
-        float pitch_angle = clamp(cast_direction.y * mix(0.18, 0.28, migration), -0.30, 0.30);
-
+        float R = max(2.0,min(radius*s_scale, viewport.y*0.40)) * (1.0+0.045*migration);
+        float yaw_angle = clamp(body_yaw*camera_axis.x, -1.08, 1.08);
+        float pitch_angle = 0.0;
         vec3 n3 = normalize(vec3(
             sin(yaw_angle) * cos(pitch_angle),
             sin(pitch_angle),
             -cos(yaw_angle) * cos(pitch_angle)
         ));
 
-        vec2 plane_offset_px = n3.xy * shoulder_px * mix(0.70, 0.26, migration);
-        vec2 array_center_px = base_center_px + plane_offset_px;
+        vec2 array_center_px = base_center_px;
         vec2 p = px - array_center_px;
 
         float tilt_len = length(n3.xy);
@@ -389,244 +378,101 @@ void main() {
         float over = clamp(intensity - 1.0, 0.0, 0.5) * 2.0;
         float px_w = max(0.0034, 1.50 / max(78.0, R * cos_tilt));
 
-        vec4 front_disk = evaluateAstrolabePlane(q_front, px_w, time, power, over);
-        vec4 back_disk = quality >= 1 ? evaluateAstrolabePlane(q_back, px_w * 1.15, -time * 0.8, power, over) : vec4(0.0);
+        vec4 front_disk = evaluateAstrolabePlane(q_front, px_w, time*0.34, power, over);
+        vec4 back_disk = quality >= 1 ? evaluateAstrolabePlane(q_back, px_w * 1.15, -time * 0.20, power, over) : vec4(0.0);
 
         vec3 array_rgb = back_disk.rgb * (0.42 * (1.0 - front_disk.a * 0.75)) + front_disk.rgb;
         float array_alpha = clamp(front_disk.a + back_disk.a * 0.38, 0.0, 1.0) * visibility;
 
-        // Sympathetic Magic Circle Rim Frost Resonance (法阵旁边的寒霜冰晶连带反应!)
-        float r_arr = length(q_front);
-        if (r_arr > 0.82 && r_arr < 1.38 && power > 0.01) {
-            float ang_arr = atan(q_front.y, q_front.x);
-            float rim_n = fbm(q_front * 3.5 + vec2(cos(time * 0.6), sin(time * 0.6)));
-            float rim_mist = exp(-pow((r_arr - 1.04) / 0.15, 2.0)) * (0.4 + 0.6 * rim_n) * min(1.0, power);
-            float rim_wave = stroke(r_arr - (1.12 + 0.05 * sin(ang_arr * 6.0 - time * 2.5)), px_w * 1.2) * min(1.0, power) * 0.65;
-            array_rgb += magicColor(vec3(0.55, 0.84, 0.98)) * (rim_mist * 0.62 + rim_wave * 0.88);
-            array_alpha = clamp(array_alpha + (rim_mist * 0.42 + rim_wave * 0.55) * visibility, 0.0, 1.0);
-        }
-
+        // The torso anchors a thin, translucent crystal engraving. Only the
+        // etched edges displace the scene. Its centre stays optically open.
+        float radial = length(q_front);
+        float scatter = (1.0-smoothstep(0.56,1.38,radial))*visibility;
         vec3 plate = color;
-        float scatter = (1.0 - smoothstep(0.56, 1.75, r_arr)) * visibility;
-        float ice_gain = clamp(effect_gain, 0.45, 1.25);
-        color = bounce(plate, vec3(0.09, 0.56, 1.0), scatter * ice_gain * (0.20 + power * 0.22));
-        float metal_peak = max(array_rgb.r, max(array_rgb.g, array_rgb.b));
-        vec3 metal_material = array_rgb / (1.0 + metal_peak * 0.45);
-        float transmission = 0.62 + 0.24 * smoothstep(0.25, 1.25, metal_peak);
-        color = mix(color, metal_material, array_alpha * transmission * min(ice_gain, 1.0));
-        bloom += array_rgb * visibility * (0.14 + 0.10 * over);
-
+        vec3 deep = magicColor(vec3(10.,36.,77.)/255.);
+        vec3 far_ice = magicColor(vec3(36.,117.,194.)/255.);
+        vec3 middle = magicColor(vec3(97.,189.,242.)/255.);
+        vec3 frost_white = magicColor(vec3(245.,252.,255.)/255.);
+        float gain = clamp(effect_gain,0.35,1.25);
+        if (radial < 1.38) {
+            float relief = smoothstep(0.26,0.95,radial);
+            float face = clamp(array_alpha * (0.18 + relief*0.62) * gain,0.,1.);
+            float rim = exp(-abs(radial - 0.97)*16.)*visibility;
+            vec2 ref_uv = cam_uv + camera_axis*q_front*array_alpha*radius*0.026/source_size;
+            vec3 behind = texture(camera_tex,clamp(ref_uv,0.002,0.998)).rgb;
+            float edge = clamp(dot(array_rgb,vec3(0.23,0.53,0.24)),0.,1.);
+            float spec = pow(max(0.,cos(atan(q_front.y,q_front.x)*3.0-time*0.39)),10.);
+            vec3 frost = mix(middle, frost_white, 0.25 + 0.58*spec + 0.17*edge);
+            color = mix(plate,behind,face);
+            color = mix(color,deep,0.14*face+0.11*rim);
+            color = bounce(color,far_ice,(0.10*scatter+0.35*rim)*(0.75+power));
+            color = mix(color,frost,face*(0.42+0.42*edge));
+            bloom += frost*face*(0.12+0.24*spec);
+        }
         if (power > 0.01) {
-            vec2 raw_aim = palm_px - chest_px;
-            vec2 dir_2d = length(raw_aim) > 8.0 ? normalize(raw_aim) : (tilt_len > 0.06 ? tilt_dir : normalize(vec2(mir_sign, -0.18)));
-            vec2 ortho_2d = vec2(-dir_2d.y, dir_2d.x);
-            vec2 rel = px - array_center_px;
-            float u_ax = dot(rel, dir_2d) / R;
-            float v_ax = dot(rel, ortho_2d) / R;
-
-            float reach = 2.15 + power * 1.15 + over * 0.65;
-            float start_gate = smoothstep(-0.32, 0.05, u_ax);
-            float end_gate = 1.0 - smoothstep(reach * 0.65, reach, u_ax);
-            float outer_half_w = 0.55 + 0.88 * clamp(u_ax * 0.45, 0.0, 1.0);
-
-            if (u_ax > -0.45 && u_ax < reach + 0.35 && abs(v_ax) < outer_half_w * 1.75) {
-                vec2 wind_uv = vec2(u_ax - time * (2.6 + power * 1.2), v_ax);
-                vec2 curl = vec2(
-                    fbm(wind_uv * 2.2 + vec2(0.0, time * 0.8)) - 0.5,
-                    fbm(wind_uv * 2.2 + vec2(5.2, -time * 0.8)) - 0.5
-                );
-
-                // ── 1. LETHAL CENTRAL CRYO-SPEAR CANNON & SINGULARITY CORE (中心极寒破甲巨枪主炮与裂空冰雷核心!) ──
-                float sing_r = length(q_front);
-                float sing_ang = atan(q_front.y, q_front.x);
-                float spike_burst = pow(abs(cos(sing_ang * 8.0 + time * 2.0)) * 0.6 + abs(sin(sing_ang * 12.0 - time * 3.2)) * 0.4, 2.2);
-                float core_facets = ridgedFbm(q_front * 8.0 - time * 4.0);
-                float core_spikes = (1.0 - smoothstep(0.04, 0.28 + spike_burst * 0.28, sing_r)) * (0.58 + 0.42 * core_facets);
-                float core_singularity = exp(-pow(sing_r / 0.19, 2.0) * 2.8);
-
-                float spear_len = 1.65 + 0.55 * power + 0.35 * over;
-                float spear_progress = clamp(u_ax / spear_len, 0.0, 1.0);
-                float spear_half_w = mix(0.22, 0.008, pow(spear_progress, 0.82)) * (1.0 + 0.18 * sin(u_ax * 14.0 - time * 12.0));
-                float spear_mask = (1.0 - smoothstep(spear_half_w * 0.15, spear_half_w, abs(v_ax))) * smoothstep(-0.15, 0.04, u_ax) * (1.0 - smoothstep(spear_len * 0.88, spear_len, u_ax));
-                float spear_ridge = exp(-abs(v_ax) / max(0.006, spear_half_w * 0.22)) * spear_mask;
-                float barb_wave = ridgedFbm(vec2(u_ax * 4.5 - time * 7.0, abs(v_ax) * 9.0));
-                float spear_barbs = pow(clamp(barb_wave, 0.0, 1.0), 2.4) * exp(-abs(v_ax) / max(0.02, spear_half_w * 1.45)) * start_gate * (1.0 - spear_progress);
-
-                float arc1_y = (fbm(vec2(u_ax * 6.5 - time * 14.0, 1.3)) - 0.5) * spear_half_w * 2.2;
-                float arc2_y = (fbm(vec2(u_ax * 8.5 + time * 16.0, 7.9)) - 0.5) * spear_half_w * 2.4;
-                float cryo_lightning = (exp(-abs(v_ax - arc1_y) * 55.0) + exp(-abs(v_ax - arc2_y) * 65.0)) * start_gate * (1.0 - spear_progress * 0.85);
-
-                float lethal_core_energy = clamp(core_singularity * 1.15 + core_spikes * 1.05 + spear_mask * 0.85 + spear_ridge * 1.25 + spear_barbs * 0.90 + cryo_lightning * 1.20, 0.0, 1.75);
-
-                // ── 2. SURROUNDING COMPANION EFFECTS WRAPPING THE CORE (环绕中心主炮盘旋的三道立体寒霜龙卷与破空冰环!) ──
-                float helical_vortex = 0.0;
-                for (int h_i = 0; h_i < 3; h_i++) {
-                    float fh = float(h_i) * TAU / 3.0;
-                    float h_phase = u_ax * 4.2 - time * 5.8 + fh;
-                    float h_rad = (0.22 + 0.34 * clamp(u_ax * 0.55, 0.0, 1.0));
-                    float h_y = sin(h_phase) * h_rad;
-                    float h_z = cos(h_phase);
-                    float h_dist = abs(v_ax - h_y + curl.y * 0.08);
-                    float h_width = 0.055 * (0.75 + 0.35 * h_z);
-                    float stream = exp(-pow(h_dist / h_width, 2.0)) * (0.55 + 0.45 * ridgedFbm(vec2(u_ax * 5.0 - time * 6.0, float(h_i))));
-                    helical_vortex += stream * (h_z > 0.0 ? 1.05 : 0.48);
-                }
-                helical_vortex *= start_gate * end_gate;
-
-                float shockwave_rings = 0.0;
-                for (int r_i = 0; r_i < 3; r_i++) {
-                    float fr = float(r_i);
-                    float ring_u = mod(time * 0.95 + fr * 0.333, 1.0) * (spear_len * 0.88);
-                    float ring_r = 0.28 + 0.38 * (ring_u / spear_len);
-                    vec2 ring_p = vec2((u_ax - ring_u) / (ring_r * 0.28), v_ax / ring_r);
-                    float r_d = abs(length(ring_p) - 1.0);
-                    float r_fade = sin(clamp(ring_u / (spear_len * 0.88), 0.0, 1.0) * PI);
-                    shockwave_rings += exp(-pow(r_d / 0.08, 2.0)) * r_fade * (0.65 + 0.35 * cos(atan(ring_p.y, ring_p.x) * 8.0));
-                }
-
-                // ── 3. SELF-SHADOWED VOLUMETRIC ICE FOG & VARIED 3D SNOWFLAKES / FACETED ICE SHARDS + SYMPATHETIC OUTER MOTES ──
-                vec2 fog_p = vec2(u_ax * 1.6 - time * 1.6, v_ax * 1.6) + curl * 0.65;
-                float f_puff1 = fbm(fog_p * 1.9);
-                float f_puff2 = fbm(fog_p * 4.0 - vec2(time * 1.1, 1.3));
-                float f_puff_lit = fbm((fog_p + vec2(0.08, -sign(v_ax) * 0.08)) * 2.8);
-                float raw_mist = smoothstep(0.24, 0.82, f_puff1 * 0.60 + f_puff2 * 0.40);
-                float flank_profile = exp(-pow(abs(v_ax) / (outer_half_w * 0.96), 2.0) * 1.55) * start_gate * end_gate;
-                float mist_density = raw_mist * flank_profile * 0.74;
-                float mist_light = clamp((f_puff_lit - f_puff1) * 3.0 + 0.48 + lethal_core_energy * 0.42, 0.0, 1.0);
-
-                // Varied 3D Snowflakes with per-layer depth gradation (远近深浅分明的四层 3D 雪花)
-                float snow_deep = 0.0, snow_mid = 0.0, snow_spec = 0.0;
-                float shard_body = 0.0, shard_spec = 0.0;
-                float scales[4] = float[4](1.65, 2.85, 4.65, 7.40);
-                float depth_fade[4] = float[4](1.00, 0.84, 0.66, 0.48);
-                int max_snow_layers = quality == 0 ? 3 : 4;
-                for (int layer = 0; layer < 4; layer++) {
-                    if (layer >= max_snow_layers) break;
-                    float fl = float(layer);
-                    float g_sc = scales[layer];
-                    vec2 b_uv = rot(fl * 0.78 - 0.32) * vec2(u_ax, v_ax);
-                    vec2 adv = b_uv * g_sc + curl * (0.38 + fl * 0.15) - vec2(time * (2.0 + fl * 0.95), sin(time * 0.9 + fl) * 0.3);
-                    vec2 cid = floor(adv);
-                    vec2 cuv = fract(adv) - 0.5;
-                    vec2 rnd = hash22(cid + vec2(fl * 29.3, fl * 47.1));
-                    float kind_h = hash21(cid + vec2(91.7, fl * 13.3));
-                    bool in_main_fan = abs(v_ax) < outer_half_w * (0.65 + 0.55 * rnd.y);
-                    bool in_sympathetic_outer = abs(v_ax) < outer_half_w * 1.68 && rnd.x > 0.78;
-                    if ((rnd.x > 0.30 && in_main_fan) || in_sympathetic_outer) {
-                        vec2 loc = cuv - (rnd - 0.5) * 0.28;
-                        float loc_r = length(loc);
-                        if (loc_r < 0.46) {
-                            float guard = 1.0 - smoothstep(0.30, 0.46, loc_r);
-                            float spin = time * (1.6 + fl * 0.8) * (rnd.y > 0.5 ? 1.0 : -1.0) + rnd.x * TAU;
-                            float tilt_cos = 0.42 + 0.58 * abs(cos(time * 1.6 + rnd.x * 19.0 + fl));
-                            float tilt_shear = 0.65 * sin(time * 1.3 + rnd.y * 23.0);
-                            float sz = mix(0.15, 0.32, pow(rnd.y, 1.35));
-                            vec2 sf = sdSnowflake3D(rot(spin) * loc, sz, kind_h, vec2(tilt_cos, tilt_shear)) * guard;
-                            float dw = depth_fade[layer] * start_gate * end_gate * (in_main_fan ? 1.0 : 0.78);
-                            if (layer >= 2) snow_deep = max(snow_deep, sf.x * dw);
-                            else snow_mid = max(snow_mid, sf.x * dw);
-                            snow_spec = max(snow_spec, sf.y * dw);
-                        }
+            // Expand toward the viewer when the palm faces the lens. Tilted
+            // hands advect the plume along the projected palm normal only.
+            vec2 axis = cast_direction.xy*camera_axis;
+            float head_on = smoothstep(0.36,0.96,abs(cast_direction.z));
+            axis *= 1.0-0.86*head_on;
+            vec2 rel = (px-palm_px)/R;
+            float power_gain = min(1.0,power*1.35)*visibility*gain;
+            float reach = 0.78+0.72*power;
+            float closest = clamp(dot(rel,axis)/max(0.001,dot(axis,axis)),0.,reach);
+            float dist = length(rel-axis*closest);
+            float spread = 0.60 + 0.40*head_on + 0.28*power;
+            if (dist < spread*1.32) {
+                float veil = 0., flash = 0., grains = 0.;
+                for (int layer=0; layer<4; ++layer) {
+                    float seed = float(layer);
+                    float life = fract(time*(0.49+0.13*power)+seed*0.25);
+                    float weight = smoothstep(0.,0.22,life)*(1.-smoothstep(0.51,1.,life));
+                    float size = 0.17+life*spread;
+                    vec2 local = (rel-axis*life*reach)/size;
+                    float rr = length(local);
+                    if (rr > 1.20) continue;
+                    vec2 drift = rot(seed*2.11+time*0.14)*local;
+                    vec2 fog_uv = drift*2.0 + seed*6.4 + vec2(0.,time*0.38);
+                    float cloud = fbm(fog_uv + noise(fog_uv*1.45)*0.72);
+                    float profile = weight*(1.-smoothstep(0.25,1.2,rr));
+                    veil += profile*smoothstep(0.16,0.82,cloud);
+                    float wave = abs(rr - 0.72 + (cloud-0.5)*0.26);
+                    flash += exp(-wave*22.0)*profile;
+                    vec2 grid = drift*(8.5-3.0*life);
+                    vec2 id = floor(grid);
+                    vec2 rnd = hash22(id+seed*52.0);
+                    vec2 flake = fract(grid)-0.5-(rnd-0.5)*0.54;
+                    if (rnd.x > 0.44 && dot(flake,flake)<0.055) {
+                        float spin = time*(rnd.x-0.5)*2.4 + rnd.y*6.28;
+                        vec2 crystal = sdFacetedIceShard(flake,0.10+0.15*rnd.y,spin,0.7);
+                        if (rnd.x > 0.87 && quality > 0)
+                            crystal = sdSnowflake3D(rot(spin)*flake,0.16,rnd.y,vec2(0.78,0.12));
+                        grains += dot(crystal,vec2(0.58,0.67))*profile;
                     }
                 }
-                float snow_body = max(snow_deep, snow_mid);
-
-                // 3 Layers of Flying 3D Faceted Ice Shards / Splinters (切面冰渣飞舞)
-                float shard_scales[3] = float[3](2.6, 4.6, 7.8);
-                int max_shard_layers = quality == 0 ? 2 : 3;
-                for (int sl = 0; sl < 3; sl++) {
-                    if (sl >= max_shard_layers) break;
-                    float fsl = float(sl);
-                    float s_sc = shard_scales[sl];
-                    vec2 sb = rot(-0.48 + fsl * 0.92) * vec2(u_ax, v_ax);
-                    vec2 s_adv = sb * s_sc + curl * 0.55 - vec2(time * (4.2 + fsl * 1.8), 0.0);
-                    vec2 sid = floor(s_adv);
-                    vec2 suv = fract(s_adv) - 0.5;
-                    vec2 srnd = hash22(sid + vec2(73.1 + fsl * 31.0, 19.7));
-                    bool shard_in_fan = abs(v_ax) < outer_half_w * 1.15 && srnd.x > 0.24;
-                    bool shard_sympathetic = abs(v_ax) < outer_half_w * 1.62 && srnd.x > 0.82;
-                    if (shard_in_fan || shard_sympathetic) {
-                        vec2 sloc = suv - (srnd - 0.5) * 0.30;
-                        float sloc_r = length(sloc);
-                        if (sloc_r < 0.45) {
-                            float sguard = 1.0 - smoothstep(0.28, 0.45, sloc_r);
-                            float s_ang = (srnd.y - 0.5) * 0.75 + curl.y * 0.4;
-                            float s_sz = mix(0.15, 0.30, srnd.y);
-                            float s_aspect = mix(0.45, 1.15, fract(srnd.x * 7.3));
-                            vec2 sh = sdFacetedIceShard(sloc, s_sz, s_ang, s_aspect) * sguard;
-                            float sw = (0.98 - fsl * 0.20) * start_gate * end_gate * (shard_in_fan ? 1.0 : 0.75);
-                            shard_body = max(shard_body, sh.x * sw);
-                            shard_spec = max(shard_spec, sh.y * sw);
-                        }
-                    }
-                }
-
-                float gain_m = clamp(0.60 + 0.52 * power + 0.28 * over, 0.0, 1.50) * visibility * clamp(effect_gain, 0.45, 1.30);
-
-                // User-specified four-layer glacier palette, RGB/255 (not the alternate supplied README palette).
-                vec3 ice_crevice = vec3(10.0, 36.0, 77.0) / 255.0;   // #0A244D
-                vec3 ice_far = vec3(36.0, 117.0, 194.0) / 255.0;     // #2475C2
-                vec3 ice_middle = vec3(97.0, 189.0, 242.0) / 255.0;  // #61BDF2
-                vec3 ice_surface = vec3(245.0, 252.0, 255.0) / 255.0;// #F5FCFF
-                // Composite Layer A: Deep Self-Shadowed Volumetric Glacial Ice Fog (深邃冰隙暗部 -> 透光冰川蓝 -> 表层白霜)
-                vec3 mist_dark = magicColor(ice_crevice);
-                vec3 mist_mid = magicColor(ice_middle);
-                vec3 mist_bright = magicColor(ice_surface);
-                vec3 mist_col = mix(mist_dark, mist_mid, smoothstep(0.0, 0.56, mist_light));
-                mist_col = mix(mist_col, mist_bright, smoothstep(0.50, 0.98, mist_light));
-                float frost_light = flank_profile * min(power, 1.0) * visibility * ice_gain;
-                scatter = max(scatter, frost_light);
-                color = bounce(color, vec3(0.06,0.48,1.0), 0.44 * frost_light);
-                float optical_depth = max(0.0, mist_density * gain_m);
-                float fog = 1.0 - exp(-0.67 * optical_depth);
-                color = mix(color, mist_col, min(fog, 0.47) * (1.0 - 0.6 * hand));
-
-                // Composite Layer B: Multi-Depth Glacial Ice Crystals, Helical Vortex Ribbons & Shockwave Rings
-                float crystal_shadow = clamp(snow_body + shard_body, 0.0, 1.0);
-                color = mix(color, magicColor(ice_crevice), crystal_shadow * 0.48);
-                vec3 deep_glacier_blue = ice_far;
-                vec3 clear_ice_blue = ice_middle;
-                vec3 rime_white_spec = ice_surface;
-                vec3 surround_rgb = deep_glacier_blue * (snow_deep * 0.85 + shard_body * 0.45 + helical_vortex * 0.35)
-                                  + clear_ice_blue * (helical_vortex * 0.65 + shockwave_rings * 0.72 + snow_mid * 0.75 + shard_body * 0.55)
-                                  + rime_white_spec * (helical_vortex * 0.58 + shockwave_rings * 0.70 + snow_spec * 0.76 + shard_spec * 1.15);
-                surround_rgb = magicColor(surround_rgb);
-                float surround_peak = max(surround_rgb.r, max(surround_rgb.g, surround_rgb.b));
-                color = mix(color, surround_rgb / (1.0 + surround_peak * 0.40),
-                            clamp(surround_peak * gain_m * 0.66, 0.0, 0.84));
-
-                // Composite Layer C (DOMINANT LETHAL CENTERPIECE): Deep Refracted Glacier Core + Crystalline Ice-Lance Cannon!
-                color = mix(color, magicColor(ice_crevice), clamp(spear_mask * 0.58, 0.0, 0.58));
-                float facet_contrast = clamp(core_facets * 0.55 + spear_ridge * 0.65, 0.0, 1.0);
-                vec3 core_glacier = mix(ice_far, ice_middle, facet_contrast);
-                vec3 core_rgb = core_glacier * (lethal_core_energy * 0.76)
-                              + ice_surface * pow(clamp(lethal_core_energy * (0.72 + 0.38 * facet_contrast), 0.0, 1.5), 1.35) * 1.18;
-                core_rgb = magicColor(core_rgb);
-                float core_peak = max(core_rgb.r, max(core_rgb.g, core_rgb.b));
-                vec3 core_material = core_rgb / (1.0 + core_peak * 0.54);
-                float core_alpha = clamp(lethal_core_energy * gain_m * 0.60, 0.0, 0.91);
-                if (core_alpha > 0.02) {
-                    vec2 bend = camera_axis * (q_front * 0.036 + ortho_2d * (facet_contrast - 0.5) * 0.095);
-                    vec3 through = texture(camera_tex, clamp(cam_uv + bend * radius / source_size, 0.002, 0.998)).rgb;
-                    core_material = mix(core_material, through * vec3(0.74,0.92,1.0), 0.34 - 0.24 * facet_contrast);
-                }
-                color = mix(color, core_material, core_alpha);
-                bloom += (core_material * 0.20 + surround_rgb * 0.12) * gain_m;
+                float halo = exp(-dot(rel,rel)*3.)*power_gain;
+                scatter = max(scatter,halo);
+                float opacity = 1.-exp(-0.67*veil*power_gain);
+                color = bounce(color,middle,halo*0.88);
+                color = mix(color,mix(middle,frost_white,0.52+0.30*flash),opacity);
+                color = mix(color,frost_white,clamp((grains+flash*0.20)*power_gain,0.,0.88));
+                bloom += (middle*halo*0.18+frost_white*(grains+flash*0.38)*power_gain*0.3);
             }
         }
-        if (hand > 0.0) {
-            float frost = scatter * (0.24 + 0.45 * min(power, 1.0)) * silhouette.g;
+        if (silhouette.g > 0.0 || hand > 0.0) {
+            float frost = scatter * (0.16 + 0.39 * min(power, 1.0)) * silhouette.g;
             vec3 lit_hand = bounce(plate, vec3(0.15, 0.72, 1.0), frost * 0.85);
-            float cover = hand * (0.43 + 0.54 * silhouette.g);
-            color = mix(color, lit_hand, cover);
+            float cover = mix(silhouette.g,hand,0.58) * (0.36 + 0.58 * silhouette.g);
+            color = mix(color, lit_hand, cover * (0.62 + 0.38 * silhouette.g));
             bloom *= 1.0 - cover;
         }
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // MODE 2: MIRROR SPELL (镜界术 — 1px 精雕切角八角铂金蓝宝魔镜，彻底去除彩虹色与中心怪异线条!)
+    // MODE 2: Local mirror with a silver bevel
     // ═══════════════════════════════════════════════════════════════════════════
     if (mode == 2 && visibility > 0.001) {
+        vec3 outside = color;
         vec2 c_px = map_point(center);
         float r_px = max(0.001, radius * s_scale);
         // Restore the v0.4.2 display-to-source transform before folding/reflection.
@@ -639,7 +485,7 @@ void main() {
         if (sdf < 0.08) {
             float inside = 1.0 - smoothstep(-0.008, 0.008, sdf);
             if (inside > 0.001) {
-                vec2 u_v = q * 0.5 + 0.5;
+                vec2 u_v = vec2(-q.x,q.y) * (0.465 + 0.012*dot(q,q)) + 0.5;
                 float facet = 0.0;
                 float mt = mod(mirror_time, 4096.0);
                 if (folded == 1) {
@@ -670,55 +516,34 @@ void main() {
                     else reflected.b = val;
                 }
 
-                reflected = reflected * vec3(0.86, 0.93, 1.05) + vec3(0.015, 0.032, 0.065);
-                float vig = smoothstep(0.32, 0.98, q_norm);
-                reflected *= 1.0 - vig * 0.22;
-
-                float phase = atan(q.y, q.x) * 24.0 + mt * 0.4;
-                float astral_etch = smoothstep(0.45, 0.95, 0.5 + 0.5 * cos(phase)) * bevel;
-                float sweep_pos = q.x * 0.65 + q.y * 0.75 - sin(mt * 0.7) * 0.35;
-                float sweep = exp(-pow(sweep_pos * 5.2, 2.0)) * 0.15 + exp(-pow((sweep_pos - 0.16) * 14.0, 2.0)) * 0.22;
-
-                reflected += astral_etch * vec3(0.88, 0.78, 0.58) * 0.32;
-                reflected += (sweep + bevel * 0.22) * vec3(0.78, 0.88, 0.98);
-                reflected += facet * vec3(0.82, 0.92, 1.00);
-                reflected = clamp(reflected, 0.0, 1.0);
-
+                float vignette = smoothstep(0.45,1.14,q_norm);
+                reflected = reflected * vec3(0.94,0.98,1.0) + vec3(0.010,0.017,0.025);
+                reflected *= 1.0 - 0.12*vignette;
+                reflected += vec3(0.80,0.92,1.0)*(0.13*bevel+facet*0.54);
+                reflected = clamp(reflected,0.,1.);
                 color = mix(color, reflected, inside * visibility);
             }
 
-            float outer_rim = stroke(sdf, 0.010);
-            float inner_rim = stroke(sdf + 0.040, 0.007);
-            float bevel_rim = stroke(sdf + 0.105, 0.0045);
-            float inlay_band = smoothstep(-0.040, -0.002, sdf) * (1.0 - smoothstep(-0.002, 0.010, sdf));
-            float scroll_pat = smoothstep(0.2, 0.85, sin(atan(q.y, q.x) * 36.0) * cos((sdf + 0.021) * 140.0)) * inlay_band;
-
-            vec2 corners[8] = vec2[8](
-                vec2(-0.68, -1.0), vec2(0.68, -1.0), vec2(1.0, -0.68), vec2(1.0, 0.68),
-                vec2(0.68, 1.0), vec2(-0.68, 1.0), vec2(-1.0, 0.68), vec2(-1.0, -0.68)
-            );
-            float corner_gems = 0.0;
-            for (int i = 0; i < 8; ++i) {
-                vec2 dv = abs(q - corners[i]);
-                float star_d = min(dv.x + dv.y * 2.8, dv.y + dv.x * 2.8);
-                corner_gems += 1.0 - smoothstep(0.005, 0.050, star_d);
-            }
-
-            vec3 frame_col =
-                vec3(0.05, 0.12, 0.28) * inlay_band * 0.85 +
-                vec3(0.95, 0.84, 0.62) * (outer_rim + inner_rim * 0.90 + bevel_rim * 0.65 + scroll_pat * 0.75) +
-                vec3(0.90, 0.98, 1.00) * corner_gems * 1.25;
-
-            // Sample the room in the narrow silver bevel only. The CPU frozen
-            // patch and the live glass still use the same interior mapping.
-            vec2 probe = cam_uv + camera_axis * normalize(q + vec2(0.0001)) * radius * 0.24 / source_size;
-            vec3 room = texture(camera_tex, clamp(probe, 0.002, 0.998)).rgb;
-            frame_col *= vec3(0.34, 0.40, 0.47) + 0.73 * room;
-            // Explicit closing state fades the rim as the clean interior dissolves.
-            frame_col *= mirror_closing == 1 ? visibility : 1.0;
-            color = mix(color, color * 0.4, inlay_band * visibility * 0.65);
-            color += frame_col * visibility * clamp(effect_gain, 0.45, 1.30);
-            bloom += frame_col * visibility * 0.18;
+            // A cut silver edge with a second reflection displaced toward the
+            // opposite side of the room. Keep the interior free of overlay lines.
+            float width = clamp(1.4/r_px,0.003,0.024);
+            float lip = 1.-smoothstep(0.0,width*1.25,abs(sdf));
+            float inner = 1.-smoothstep(0.0,width,abs(sdf+0.043));
+            float band = smoothstep(-0.064,-0.028,sdf)*(1.-smoothstep(-0.005,0.008,sdf));
+            vec2 edge_normal = aq.x+aq.y > 1.55 && min(aq.x,aq.y)>0.66
+                ? sign(q)*0.7071 : (aq.x>aq.y ? vec2(sign(q.x),0.) : vec2(0.,sign(q.y)));
+            vec2 probe = center/source_size + (vec2(-q.x,q.y)*vec2(0.72,0.54)
+                       - edge_normal*0.32)*radius/source_size;
+            vec3 room = texture(camera_tex,clamp(probe,0.002,0.998)).rgb;
+            float glint = pow(abs(dot(edge_normal,vec2(cos(mirror_angle+0.54),sin(mirror_angle+0.54)))),6.);
+            vec3 silver = mix(room,vec3(0.68,0.80,0.87),0.27+0.21*glint);
+            float fade = visibility * (mirror_closing == 1 ? visibility : 1.0);
+            color = mix(color,silver*(0.67+0.30*glint),band*fade);
+            vec3 bevel_light = (0.38+0.52*room)*vec3(0.85,0.96,1.0)*(lip+inner*0.52);
+            color += bevel_light*fade*clamp(effect_gain,0.4,1.15);
+            float fingers = hand;
+            color = mix(color, outside, fingers);
+            bloom += bevel_light*fade*0.08*(1.-fingers);
         }
     }
 
@@ -758,7 +583,7 @@ void main() {
                 // ── KIND 2 BACKGROUND WAKE & AFT SONIC BOOM CONE (rendered behind the water sphere!) ──
                 float front_boom_mask = 0.0;
                 vec3 front_boom_col = vec3(0.0);
-                if (kind == 2 && proj_par > -3.80 && proj_par < 1.38 && abs(proj_perp) < 2.40) {
+                if (kind == 2 && speed > 120.0 && proj_par > -3.80 && proj_par < 1.38 && abs(proj_perp) < 2.40) {
                     float shot_age = max(0.0, m.z);
                     float launch_burst = 0.62 + 0.38 * exp(-shot_age * 2.4);
                     float gain_w = clamp(effect_gain, 0.45, 1.30) * o.w;
@@ -965,7 +790,7 @@ void main() {
                     bloom = mix(bloom, prior_bloom, hand);
                 }
                 // Composite the front half of the 3D Mach sonic-boom vapor ring & leading bow shockwave over the flying orb!
-                if (kind == 2) {
+                if (kind == 2 && speed > 120.0) {
                     if (front_boom_mask > 0.01) {
                         color = mix(color, front_boom_col, front_boom_mask);
                     }
@@ -985,6 +810,11 @@ void main() {
                 vec2 u = p / r;
                 float dist = length(u);
                 float mist_r = 0.30 + age * 1.90;
+                float ripple_d = dist-mist_r;
+                float travel = exp(-abs(ripple_d)*4.8)*sin(ripple_d*21.0)*fade;
+                vec2 wave_uv = cam_uv + u*camera_axis*travel*0.128*o.z/source_size;
+                vec3 wet_glass = texture(camera_tex,clamp(wave_uv,0.002,0.998)).rgb;
+                color = mix(color,wet_glass,fade);
                 float mist_ring = exp(-pow((dist - mist_r) * 3.4, 2.0)) * fbm(u * 4.0 + time * 2.2) * fade;
                 float splash_spec = 0.0, splash_body = 0.0;
                 for (int k = 0; k < 28; k++) {
@@ -996,8 +826,11 @@ void main() {
                     float d_drop = length(u - pos);
                     if (d_drop < dr) {
                         float dz = sqrt(max(0.0, 1.0 - (d_drop / dr) * (d_drop / dr)));
-                        splash_body += 0.45 + 0.55 * (1.0 - dz);
-                        splash_spec += pow(dz, 8.0);
+                        vec2 lens_normal = (u-pos)/dr;
+                        vec2 drop_uv = cam_uv - lens_normal*camera_axis*dr*o.z/source_size;
+                        color = mix(color,texture(camera_tex,clamp(drop_uv,0.002,0.998)).rgb,0.84*fade);
+                        splash_body += 0.42 * (1.0 - dz);
+                        splash_spec += pow(max(0.,dot(vec3(lens_normal,dz),normalize(vec3(-0.48,-0.60,0.71)))),36.);
                     }
                 }
                 vec3 sp_col = vec3(0.68, 0.92, 1.00) * (mist_ring * 0.65 + splash_body * 0.75) + vec3(1.0) * splash_spec * 1.25;

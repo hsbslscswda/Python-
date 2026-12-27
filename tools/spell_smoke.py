@@ -94,12 +94,24 @@ def main():
     ]:
         QTimer.singleShot(stamp, lambda name=name: window.stage_image(args.output / (name + ".png")))
     QTimer.singleShot(9200, lambda: window.mode.setCurrentIndex(4))
-    QTimer.singleShot(14200, lambda: window.stage_image(args.output / "fire-dual.png"))
-    QTimer.singleShot(14500, lambda: window.grab().save(str(args.output / "ui-fire.png")))
+    # Full-window GL readback can block the worker for longer than the loss
+    # timeout. Check extinguishing on cycle one, then capture on cycle two.
+    def capture_fire():
+        if not window.pipeline.event_counts["fire_out"]:
+            return
+        if window.data.scene and window.data.scene.spell.state == "BURNING":
+            capture.stop()
+            window.stage_image(args.output / "fire-dual.png")
+            window.grab().save(str(args.output / "ui-fire.png"))
+
+    capture = QTimer()
+    capture.timeout.connect(capture_fire)
+    capture.start(120)
     report = {}
 
     def finish():
         timer.stop()
+        capture.stop()
         window.close()
         report.update(
             synthetic_only=True,
@@ -112,7 +124,7 @@ def main():
         )
         (args.output / "results.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), "utf-8")
 
-    QTimer.singleShot(18200, finish)
+    QTimer.singleShot(25100, finish)
     result = app.exec()
     assert report["workers_closed_cleanly"]
     for event in (

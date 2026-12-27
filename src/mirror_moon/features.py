@@ -40,9 +40,15 @@ def classify(points, previous=Shape.UNKNOWN, world=None):
     for base, joint, tip in ((5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)):
         angle = angle3(coords[base], coords[joint], coords[tip]) or 0.0
         ratio = math.dist(coords[tip], coords[0]) / max(1e-6, math.dist(coords[base], coords[0]))
-        extended += angle > 145.0 and ratio > (1.30 if previous == Shape.OPEN else 1.40)
-        folded += angle < 145.0 or ratio < (1.55 if previous == Shape.FIST else 1.40)
-    if folded >= 3 or (folded >= 2 and extended == 0):
+        # Naturally curved, foreshortened fingers can still extend well beyond
+        # the palm. A bend alone is not evidence of a clenched hand.
+        if angle > 122.0 and ratio > (1.27 if previous == Shape.OPEN else 1.35):
+            extended += 1
+        elif ratio < (1.24 if previous == Shape.FIST else 1.18) and angle < 140.0:
+            folded += 1
+    if folded >= 3 and extended == 0:
+        if world and math.dist(coords[4], coords[9]) > 0.78 * math.dist(coords[0], coords[9]):
+            return Shape.OTHER
         return Shape.FIST
     pinch = math.dist(coords[4], coords[8]) / width
     if pinch < (0.4 if previous == Shape.PINCH else 0.25):
@@ -188,15 +194,30 @@ class FeatureExtractor:
             category = hands.handedness[index][0]
             return category.category_name.lower(), getattr(category, "score", 0.7)
 
+        # A pose can collapse onto the face in a close-up with crossed arms.
+        # Use the existing hands-only path only for a single person and two
+        # distinct, confidently labelled hands larger than the estimated torso.
+        collapsed = (
+            len(sets) == 1
+            and len(candidates) == 2
+            and {label(i)[0] for i in candidates} == {"left", "right"}
+            and all(label(i)[1] > 0.75 and distance(raw[i][0], raw[i][9]) > scale * 1.25 for i in candidates)
+        )
+        if collapsed:
+            valid = False
+            scale = 3.2 * sum(distance(raw[i][0], raw[i][9]) for i in candidates) / 2
+
         def cost(side, index):
             if index is None:
                 return 0.95
             wrist = 15 if side == "left" else 16
             hand = raw[index]
-            q = confidence(wrist)
+            q = 0.0 if collapsed else confidence(wrist)
             prior = self.previous.get(side)
             age = timestamp - self.last_seen.get(side, -99.0)
-            if q >= 0.35:
+            if collapsed:
+                geometric = 0.12 if label(index)[0] == side else 1.35
+            elif q >= 0.35:
                 geometric = distance(hand[0], xy(wrist)) / scale * (0.55 + 0.45 * q)
             elif prior and age < 0.35:
                 geometric = distance(hand[0], prior[0]) / scale + 0.15
