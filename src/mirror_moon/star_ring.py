@@ -24,6 +24,7 @@ class Circle:
         self.approach_until = 0.0
         self.distances = deque(maxlen=2048)
         self.support_path = deque(maxlen=2048)
+        self.last_palm = None
         self.session_started = False
         self.migration = self.intensity = 0.0
         self.last_t = None
@@ -78,6 +79,7 @@ class Circle:
                     self.support = arm.side
                     self.caster = "right" if arm.side == "left" else "left"
                     self.controllers[self.caster] = IntensityController()
+                    self.last_palm = None
                     self.forward = ForwardCast()
                     self.last_open = self.last_caster_hand = -1e9
                     self.last_caster = t
@@ -262,7 +264,7 @@ class Circle:
                 self.support = self.caster = None
                 self.distances.clear()
                 self.support_path.clear()
-        target = 1.0 if self.state == "OVERDRIVE" else 0.45 if self.state == "TRANSFER" else 0.0
+        target = 1.0 if self.state == "OVERDRIVE" else 0.095 if self.state == "TRANSFER" else 0.0
         self.migration += max(-dt / 0.35, min(dt / 0.35, target - self.migration))
         visibility = 0.0 if self.state == "OFF" else 1.0
         if self.state == "FADING":
@@ -271,7 +273,10 @@ class Circle:
             visibility = min(1.0, (t - self.entered) / self.cfg.summon_animation)
         center = f.chest
         if self.caster:
-            palm = f.arm(self.caster).palm or f.arm(self.caster).wrist
+            arm = f.arm(self.caster)
+            if arm.hand_valid:
+                self.last_palm = arm.palm or arm.wrist
+            palm = self.last_palm or center
             m = smoothstep(self.migration)
             center = tuple(a + (b - a) * m for a, b in zip(center, palm))
         hints = {

@@ -79,7 +79,7 @@ def mirror_texture(rgb, center, radius, angle, folded, body_scale=120.0, timesta
     height = int(np.clip(round(r * 2.0 * MIRROR_ASPECT), 8, 768))
     x, y = np.meshgrid(np.linspace(-1, 1, width, dtype="f4"), np.linspace(-1, 1, height, dtype="f4"))
     sdf = np.maximum(np.maximum(np.abs(x) - 1, np.abs(y) - 1), (np.abs(x) + np.abs(y) - 1.68) * 0.70710678)
-    # Match the live shader so the moon and refracted room freeze into shards.
+    # Match the live shader so the facets and refracted room freeze into shards.
     t = timestamp % 4096
     phase = float(folded)
     rho = np.maximum(np.maximum(np.abs(x), np.abs(y)), (np.abs(x) + np.abs(y)) / 1.68)
@@ -124,31 +124,18 @@ def mirror_texture(rgb, center, radius, angle, folded, body_scale=120.0, timesta
         channels.append(sample.astype("f4") / 255.0)
     reflected = np.stack(channels, axis=-1)
     shade = 0.13 + 0.12 * phase + 0.17 * rho + 0.18 * pane
-    mx, my = (x + 0.40 - 0.40 * phase) / 0.68, y + 0.24 - 0.17 * phase
-    mr = 0.166 + phase * 0.13
-    outer = np.hypot(mx, my) - mr
-    cut = np.hypot(mx - 0.42 * mr, my + 0.23 * mr) - mr * 0.91
-    crescent = (1 - _smoothstep(-0.007, 0.007, outer)) * _smoothstep(-0.006, 0.006, cut)
-    lunar = (
-        0.72
-        + 0.26 * np.exp(-np.abs(outer) * 36)
-        + 0.09 * np.sin(54 * mx + np.sin(68 * my)) * np.cos(41 * my + np.sin(75 * mx))
-    )
-    aura = np.exp(-np.abs(outer) * 10)
-    path = np.exp(-np.abs(mx + wave * 0.052) * 5.5) * water * np.maximum(0, 0.76 - horizon)
-    gleam = np.maximum(crescent, _smoothstep(0.24, 0.78, wave) * path)
     horizon_light = np.exp(-np.abs(horizon) * 5.5)
     tint = pane * (1 + np.cos(arc * 8 + t * 0.58))
-    for i, (base, sky, blue, prism, edge, halo, gold) in enumerate(
+    for i, (base, sky, blue, prism, edge) in enumerate(
         (
-            (0.82, 0.025, 0.05, 0.035, 0.55, 0.48, 1.0),
-            (0.94, 0.064, 0.18, 0.115, 0.89, 0.76, 0.93),
-            (1.0, 0.16, 0.22, 0.154, 1.0, 1.0, 0.72),
+            (0.82, 0.025, 0.05, 0.035, 0.55),
+            (0.94, 0.064, 0.18, 0.115, 0.89),
+            (1.0, 0.16, 0.22, 0.154, 1.0),
         )
     ):
         a = reflected[:, :, i] * base * (1 - shade) + (sky + blue * horizon_light) * shade
-        a += prism * tint + edge * (0.16 * bevel + facet * 0.59) + halo * (aura * 0.28 + path * 0.32)
-        reflected[:, :, i] = a * (1 - gleam) + gold * gleam * (1 + (lunar - 1) * crescent)
+        a += prism * tint + edge * (0.16 * bevel + facet * 0.59)
+        reflected[:, :, i] = a
     result = (np.clip(reflected, 0, 1) * 255).astype("uint8")
     result.flags.writeable = False
     return result
