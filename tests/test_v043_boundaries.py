@@ -91,13 +91,16 @@ def test_other_support_never_changes_single_hand_anchor_or_size():
 
 
 @pytest.mark.parametrize("kind", ["mirror", "water"])
-def test_low_but_in_frame_occlusion_is_not_an_out_of_frame_drop(kind):
+def test_low_in_frame_rest_dismisses_only_mirror(kind):
     obj = open_mirror() if kind == "mirror" else water_ball()
     for i in range(12):
         f = dropped(0.85 + i * 0.05)
         f = replace(f, arms=tuple(replace(a, wrist=(a.wrist[0], 640.0)) for a in f.arms))
         view, _ = obj.update(f)
-        assert view.state not in ("CLOSING", "OFF", "IDLE")
+        if kind == "water" or i < 6:
+            assert view.state not in ("CLOSING", "OFF", "IDLE")
+        else:
+            assert view.visibility == 0.0
 
 
 def test_water_wide_scaling_never_snaps_to_single_hand_or_oscillates():

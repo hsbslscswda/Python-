@@ -34,6 +34,9 @@ class Arm:
     openness: float | None = None
     palm_scale: float = 0.0
     upper_valid: bool = False
+    shoulder_confidence: float = 0.0
+    elbow_confidence: float = 0.0
+    forward_reach: float | None = None
 
     @property
     def source(self):
@@ -78,6 +81,7 @@ class Event:
     image: object = field(default=None, repr=False, compare=False)
     folded: bool = False
     body_scale: float = 1.0
+    fold_progress: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,7 @@ class SpellView:
     quality: str = "等待人物"
     control_reliable: bool = True
     objects: tuple = ()
+    fold_progress: float = 1.0
 
 
 @dataclass(frozen=True)

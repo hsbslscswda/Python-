@@ -1,4 +1,4 @@
-"""Robust continuous control; no palm-size or 2D-projection substitute for elbow depth."""
+"""Separate calibrated angle control from the estimate used during a forward reach."""
 
 import math
 import statistics
@@ -80,4 +80,53 @@ class IntensityController:
         self.value = max(0.0, min(1.0, self.value))
         if target == 0.0 and self.value < 0.015:
             self.value = 0.0
+        return self.value
+
+
+class ForwardCast:
+    """Assist an observed open palm pushed at the camera, independently of elbow calibration."""
+
+    def __init__(self):
+        self.samples = deque(maxlen=3)
+        self.last_t = None
+        self.value = 0.0
+
+    def update(self, arm, frame, observed):
+        now = frame.timestamp
+        dt = now - self.last_t if self.last_t is not None else 0.05
+        self.last_t = now
+        if dt > 0.25 or dt <= 0:
+            self.samples.clear()
+            self.value = 0.0
+            dt = 0.05
+        if not observed or arm.palm is None or arm.openness is None or arm.openness < 0.48:
+            self.samples.clear()
+            self.value = 0.0
+            return 0.0
+        s = max(1.0, frame.scale)
+        near_axis = math.dist(arm.wrist, arm.shoulder) / s < 0.78
+        toward = arm.normal is not None and abs(arm.normal[2]) >= 0.48
+        hidden = not arm.elbow_visible or arm.angle is None
+        foreshortened = hidden or math.dist(arm.elbow, arm.wrist) < 0.38 * s
+        reach = arm.forward_reach
+        # Shoulder-to-wrist projection along the camera axis is independent
+        # of the hidden elbow. Never combine hand and pose world coordinates.
+        z = smoothstep((reach - 0.66) / 0.61) if reach is not None else 0.0
+        target = 0.0
+        if near_axis and (foreshortened and toward or z > 0.45):
+            target = 0.36 + 0.64 * z if hidden else z
+            # When the pose wrist is also hidden, require a coherent front
+            # palm, foreshortening and shoulder alignment as well as size.
+            span = arm.palm_scale / s
+            if foreshortened and toward and 0.20 <= span < 1.15 and (hidden or z > 0.20 or span > 0.34):
+                target = max(target, 0.36 + 0.64 * smoothstep((span - 0.22) / 0.15))
+        elif hidden:
+            target = 0.35
+        self.samples.append(target)
+        if len(self.samples) < 2:
+            return 0.0
+        confirmed = min(self.samples) if len(self.samples) == 2 else statistics.median(self.samples)
+        self.value += (confirmed - self.value) * (1.0 - math.exp(-dt / 0.085))
+        if confirmed == 1.0 and self.value >= 0.97:
+            self.value = 1.0
         return self.value

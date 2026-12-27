@@ -155,6 +155,17 @@ def main():
         report["fixed_input_near_white_fraction"] = {"before": white_before, "after": white_after}
         assert white_after <= max(white_before * 1.10, 0.001), report
 
+        # Also measure the engraving against light clothing, without using personal images.
+        shirt = np.full_like(flat, (223, 217, 202))
+        y, x = np.mgrid[:360, :640]
+        region = (np.hypot(x - 320, y - 180) < 140) & (np.hypot(x - 320, y - 180) > 108)
+        contrast = {}
+        for name, frag in ((args.comparison_label, args.comparison.read_text("utf8")), (__version__, source)):
+            pixels = draw(frag, shirt, (640, 360), quality=1)
+            luma = pixels[region] @ np.array([0.2126, 0.7152, 0.0722])
+            contrast[name] = float(np.percentile(luma, 90) - np.percentile(luma, 10))
+        report["light_fabric_rim_luma_p90_minus_p10"] = contrast
+
     # A foreground finger must hide a held orb but leave a travelling projectile intact.
     mask = np.zeros((360, 640, 2), np.uint8)
     mask[200:282, 369:390] = 255
@@ -201,7 +212,7 @@ def main():
     rows = []
     for test_radius in (12.0, 120.0, 360.0):
         for mirrored in (False, True):
-            for folded in (False, True):
+            for folded in (0.0, 0.5, 1.0):
                 for angle in (0.0, 0.8):
                     cpu = mirror_texture(rgb, (320.0, 180.0), test_radius, angle, folded, 100.0, 12.0)
                     h, w = cpu.shape[:2]
@@ -212,7 +223,7 @@ def main():
                         mode=2,
                         radius=test_radius,
                         mirror_angle=angle,
-                        folded=int(folded),
+                        folded=folded,
                         mirrored=int(mirrored),
                     )
                     px, py = np.meshgrid(

@@ -19,7 +19,7 @@ uniform float mirror_angle;
 uniform int mode;
 uniform int mirrored;
 uniform int lightning;
-uniform int folded;
+uniform float folded;
 uniform float effect_gain;
 uniform int quality;
 uniform float body_yaw;
@@ -384,8 +384,8 @@ void main() {
         vec3 array_rgb = back_disk.rgb * (0.42 * (1.0 - front_disk.a * 0.75)) + front_disk.rgb;
         float array_alpha = clamp(front_disk.a + back_disk.a * 0.38, 0.0, 1.0) * visibility;
 
-        // The torso anchors a thin, translucent crystal engraving. Only the
-        // etched edges displace the scene. Its centre stays optically open.
+        // A thick, absorbing rim lets white engraving survive a bright shirt.
+        // Refraction and transmitted colour both come from the current frame.
         float radial = length(q_front);
         float scatter = (1.0-smoothstep(0.56,1.38,radial))*visibility;
         vec3 plate = color;
@@ -394,20 +394,31 @@ void main() {
         vec3 middle = magicColor(vec3(97.,189.,242.)/255.);
         vec3 frost_white = magicColor(vec3(245.,252.,255.)/255.);
         float gain = clamp(effect_gain,0.35,1.25);
+        float energy = min(1.,power);
         if (radial < 1.38) {
-            float relief = smoothstep(0.26,0.95,radial);
-            float face = clamp(array_alpha * (0.18 + relief*0.62) * gain,0.,1.);
-            float rim = exp(-abs(radial - 0.97)*16.)*visibility;
-            vec2 ref_uv = cam_uv + camera_axis*q_front*array_alpha*radius*0.026/source_size;
+            float a = atan(q_front.y,q_front.x);
+            float rim = exp(-abs(radial-0.96)*12.);
+            float rim2 = exp(-abs(radial-0.58)*19.);
+            float band = smoothstep(0.765,0.79,radial)*(1.-smoothstep(1.,1.018,radial));
+            float sheet = smoothstep(0.09,0.57,radial)*(1.-smoothstep(0.99,1.04,radial));
+            float ridge = clamp(dot(array_rgb,vec3(0.23,0.53,0.24)),0.,1.);
+            float spec = pow(max(0.,cos(a*3.0-time*0.39)),10.);
+            float stria = noise(q_front*15.+noise(q_front*6.)*2.);
+            float facets = abs(fract((a+time*0.02)*24./TAU)*2.-1.);
+            vec2 bend = q_front*(0.03*sheet*(stria-0.5)+band*0.056*(facets-0.5)+0.018*ridge);
+            vec2 ref_uv = cam_uv + camera_axis*bend*R/(s_scale*source_size);
             vec3 behind = texture(camera_tex,clamp(ref_uv,0.002,0.998)).rgb;
-            float edge = clamp(dot(array_rgb,vec3(0.23,0.53,0.24)),0.,1.);
-            float spec = pow(max(0.,cos(atan(q_front.y,q_front.x)*3.0-time*0.39)),10.);
-            vec3 frost = mix(middle, frost_white, 0.25 + 0.58*spec + 0.17*edge);
-            color = mix(plate,behind,face);
-            color = mix(color,deep,0.14*face+0.11*rim);
-            color = bounce(color,far_ice,(0.10*scatter+0.35*rim)*(0.75+power));
-            color = mix(color,frost,face*(0.42+0.42*edge));
-            bloom += frost*face*(0.12+0.24*spec);
+            float light_bg = smoothstep(0.18,0.84,dot(behind,vec3(0.24,0.65,0.11)));
+            float cover = clamp(visibility*gain,0.,1.);
+            float density = sheet*(0.24+0.26*light_bg+0.17*stria)+0.33*band+rim2*0.24;
+            vec3 glass = mix(behind,deep,min(0.88,density));
+            glass += far_ice*(0.26*sheet*stria+0.32*band*facets+rim*0.19);
+            glass = bounce(glass,far_ice,(0.11*scatter+0.47*rim)*(0.85+power));
+            color = mix(plate,glass,cover);
+            float face = clamp((array_alpha-0.13*band*visibility)*gain*1.17,0.,1.);
+            vec3 frost = mix(middle,frost_white,clamp(0.20+0.40*spec+0.29*ridge+0.15*energy,0.,1.));
+            color = mix(color,frost,face*(0.61+0.37*ridge));
+            bloom += frost*face*(0.17+0.29*spec+0.08*energy)+middle*rim*0.10*cover;
         }
         if (power > 0.01) {
             // Expand toward the viewer when the palm faces the lens. Tilted
@@ -416,7 +427,7 @@ void main() {
             float head_on = smoothstep(0.36,0.96,abs(cast_direction.z));
             axis *= 1.0-0.86*head_on;
             vec2 rel = (px-palm_px)/R;
-            float power_gain = min(1.0,power*1.35)*visibility*gain;
+            float power_gain = min(1.0,0.38+power*0.92)*visibility*gain;
             float reach = 0.78+0.72*power;
             float closest = clamp(dot(rel,axis)/max(0.001,dot(axis,axis)),0.,reach);
             float dist = length(rel-axis*closest);
@@ -438,30 +449,61 @@ void main() {
                     veil += profile*smoothstep(0.16,0.82,cloud);
                     float wave = abs(rr - 0.72 + (cloud-0.5)*0.26);
                     flash += exp(-wave*22.0)*profile;
-                    vec2 grid = drift*(8.5-3.0*life);
+                    vec2 grid = drift*(6.1-3.1*life);
                     vec2 id = floor(grid);
                     vec2 rnd = hash22(id+seed*52.0);
                     vec2 flake = fract(grid)-0.5-(rnd-0.5)*0.54;
                     if (rnd.x > 0.44 && dot(flake,flake)<0.055) {
                         float spin = time*(rnd.x-0.5)*2.4 + rnd.y*6.28;
-                        vec2 crystal = sdFacetedIceShard(flake,0.10+0.15*rnd.y,spin,0.7);
+                        vec2 crystal = sdFacetedIceShard(flake,0.13+0.21*rnd.y,spin,0.7);
                         if (rnd.x > 0.87 && quality > 0)
-                            crystal = sdSnowflake3D(rot(spin)*flake,0.16,rnd.y,vec2(0.78,0.12));
+                            crystal = sdSnowflake3D(rot(spin)*flake,0.21,rnd.y,vec2(0.78,0.12));
                         grains += dot(crystal,vec2(0.58,0.67))*profile;
                     }
                 }
                 float halo = exp(-dot(rel,rel)*3.)*power_gain;
                 scatter = max(scatter,halo);
-                float opacity = 1.-exp(-0.67*veil*power_gain);
-                color = bounce(color,middle,halo*0.88);
-                color = mix(color,mix(middle,frost_white,0.52+0.30*flash),opacity);
-                color = mix(color,frost_white,clamp((grains+flash*0.20)*power_gain,0.,0.88));
-                bloom += (middle*halo*0.18+frost_white*(grains+flash*0.38)*power_gain*0.3);
+                float opacity = 1.-exp(-1.08*veil*power_gain);
+                color = bounce(color,middle,halo*0.98);
+                vec3 snow = mix(far_ice,frost_white,clamp(0.02+0.47*veil+0.46*flash,0.,1.));
+                color = mix(color,snow,opacity);
+                // Two shells of tapered, refracting crystal splinters. Each
+                // sector travels away from the palm at its own depth and speed.
+                for (int j=0;j<2;j++) {
+                    float h = float(j);
+                    float n = 11.+5.*h;
+                    vec2 v = rel-axis*reach*(0.32+0.31*h);
+                    float arc = atan(v.y,v.x)+h*0.21+PI;
+                    float id = floor(arc*n/TAU);
+                    vec2 rnd = hash22(vec2(id,17.+h));
+                    float life = fract(time*(0.45+0.24*rnd.y+0.19*energy)+rnd.x);
+                    float theta = (id+0.5)*TAU/n-PI;
+                    vec2 u = rot(theta)*v;
+                    float growth = 0.60+0.56*life;
+                    float len = growth*(0.08+0.26*rnd.y)*(0.55+energy*0.70);
+                    float radial_pos = 0.30+life*(0.40+0.43*energy+0.21*h);
+                    float w = (0.012+0.041*rnd.x)*growth;
+                    vec2 ice = vec2((u.x-radial_pos)/len, (u.y-u.x*(rnd.x-0.5)*0.13)/w);
+                    float d = abs(ice.y)+max(-ice.x*2.6,ice.x*1.4);
+                    float mask = (1.-smoothstep(0.78,1.04,d))*smoothstep(0.,0.24,life)*(1.-smoothstep(0.59,1.,life));
+                    if (mask > 0.001) {
+                        vec2 prism = vec2(-sin(theta),cos(theta))*sign(ice.y)*0.055;
+                        vec3 sampled = texture(camera_tex,clamp(cam_uv+prism*camera_axis*R/(s_scale*source_size),0.002,0.998)).rgb;
+                        float shine = pow(max(0.,1.-abs(ice.y)),8.);
+                        float side = smoothstep(-0.12,0.05,ice.y);
+                        vec3 gem = mix(sampled*vec3(0.36,0.62,0.85),middle,0.13+0.58*side);
+                        gem = mix(gem,frost_white,min(1.,shine+0.72*smoothstep(0.60,0.86,d)+side*0.22));
+                        color = mix(color,gem,mask*min(1.,power_gain));
+                        bloom += middle*shine*mask*power_gain*0.52;
+                    }
+                }
+                color = mix(color,frost_white,clamp((grains+flash*0.27)*power_gain,0.,0.93));
+                bloom += (middle*halo*0.24+frost_white*(grains+flash*0.38)*power_gain*0.36);
             }
         }
         if (silhouette.g > 0.0 || hand > 0.0) {
             float frost = scatter * (0.16 + 0.39 * min(power, 1.0)) * silhouette.g;
-            vec3 lit_hand = bounce(plate, vec3(0.15, 0.72, 1.0), frost * 0.85);
+            vec3 lit_hand = bounce(plate * (1.-vec3(0.45,0.14,0.01)*frost), vec3(0.06,0.68,1.0), frost*1.4);
             float cover = mix(silhouette.g,hand,0.58) * (0.36 + 0.58 * silhouette.g);
             color = mix(color, lit_hand, cover * (0.62 + 0.38 * silhouette.g));
             bloom *= 1.0 - cover;
@@ -469,7 +511,7 @@ void main() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // MODE 2: Local mirror with a silver bevel
+    // MODE 2: Moon gate. A live centre and separately refracted perimeter panes
     // ═══════════════════════════════════════════════════════════════════════════
     if (mode == 2 && visibility > 0.001) {
         vec3 outside = color;
@@ -482,22 +524,30 @@ void main() {
         vec2 aq = abs(q);
         float sdf = max(max(aq.x - 1.0, aq.y - 1.0), (aq.x + aq.y - 1.68) * 0.70710678);
 
-        if (sdf < 0.08) {
+        if (sdf < 0.21) {
             float inside = 1.0 - smoothstep(-0.008, 0.008, sdf);
             if (inside > 0.001) {
-                vec2 u_v = vec2(-q.x,q.y) * (0.465 + 0.012*dot(q,q)) + 0.5;
-                float facet = 0.0;
-                float mt = mod(mirror_time, 4096.0);
-                if (folded == 1) {
-                    vec2 k = q * 0.88;
-                    float len = length(k);
-                    float sector = PI / 6.0;
-                    float a_raw = atan(k.y, k.x) + mt * 0.18;
-                    float local_a = mod(a_raw, 2.0 * sector) - sector;
-                    facet += smoothstep(0.76, 0.96, len) * (0.5 + 0.5 * cos(local_a * 6.0)) * 0.18;
-                    u_v = clamp(vec2(cos(abs(local_a)), sin(abs(local_a))) * len * 0.72 + 0.5, 0.02, 0.98);
-                }
-
+                float mt = mod(mirror_time,4096.);
+                float phase = folded;
+                float rho = max(max(aq.x,aq.y),(aq.x+aq.y)/1.68);
+                float arc = atan(q.y,q.x);
+                // The clear central aperture survives folding. Each outer
+                // pane pivots a different part of the live room into view.
+                float gate = 0.79-0.21*phase+0.045*cos(8.*arc+0.28*sin(mt*0.45));
+                float pane = smoothstep(gate-0.012,gate+0.012,rho);
+                float step2 = smoothstep(0.887,0.897,rho);
+                float sector = floor((arc+PI/8.)*4./PI);
+                vec2 axis = vec2(cos(sector*PI/4.),sin(sector*PI/4.));
+                vec2 prism = q-2.*dot(q,axis)*axis;
+                vec2 lens = mix(vec2(-q.x,q.y)*(0.90+0.02*dot(q,q)),
+                                prism*(0.71+0.09*phase)+axis*(0.37+step2*0.44),pane);
+                float horizon = q.y - 0.36;
+                float water = smoothstep(0.,0.10,horizon)*(1.-pane);
+                float wave = sin(143.*horizon+3.*sin(9.*q.x+mt)+mt*1.75)
+                           *cos(31.*q.x-3.*mt+47.*horizon);
+                lens.y += water*(0.018+0.035*horizon)*wave;
+                vec2 u_v = lens*0.5+0.5;
+                float facet = exp(-abs(rho-gate)*115.)+0.66*exp(-abs(rho-0.892)*160.);
                 float bevel = smoothstep(-0.12, -0.008, sdf) * (1.0 - smoothstep(-0.008, 0.012, sdf));
                 float q_norm = length(q + vec2(1e-4));
                 vec2 n_dir = (q + vec2(1e-4)) / q_norm;
@@ -508,6 +558,8 @@ void main() {
                 for (int ch = 0; ch < 3; ++ch) {
                     float f_ch = (ch == 0) ? factors.x : ((ch == 1) ? factors.y : factors.z);
                     vec2 s_px = center + (u_v - 0.5 + n_dir * bevel * 0.014 * f_ch) * vec2(r_src * 2.0, r_src * 2.0 * 0.68);
+                    // Reflect beyond the sensor edge. Clamping used to smear the last row.
+                    s_px = (1.-abs(mod(s_px/source_size,2.)-1.))*source_size;
                     s_px = clamp(s_px, source_size * 0.002, source_size * 0.998);
                     vec2 s_uv = s_px / source_size;
                     float val = texture(camera_tex, s_uv)[ch];
@@ -516,10 +568,26 @@ void main() {
                     else reflected.b = val;
                 }
 
-                float vignette = smoothstep(0.45,1.14,q_norm);
-                reflected = reflected * vec3(0.94,0.98,1.0) + vec3(0.010,0.017,0.025);
-                reflected *= 1.0 - 0.12*vignette;
-                reflected += vec3(0.80,0.92,1.0)*(0.13*bevel+facet*0.54);
+                float shade = 0.13+0.12*phase+0.17*rho+0.18*pane;
+                vec3 sky = vec3(0.025,0.064,0.16)+vec3(0.05,0.18,0.22)*exp(-abs(horizon)*5.5);
+                reflected = mix(reflected*vec3(0.82,0.94,1.),sky,shade);
+                reflected += vec3(0.035,0.115,0.154)*pane*(1.+cos(arc*8.+mt*0.58));
+                reflected += vec3(0.55,0.89,1.)*(0.16*bevel+facet*0.59);
+                // A lunar crescent sits behind the reflected hands. The
+                // rippling return breaks into short strokes below the horizon.
+                vec2 moon = vec2((q.x+0.40-0.40*phase)/0.68,q.y+0.24-0.17*phase);
+                float mr = 0.166+phase*0.13;
+                float outer = length(moon)-mr;
+                float cut = length(moon-vec2(0.42,-0.23)*mr)-mr*0.91;
+                float crescent = (1.-smoothstep(-0.007,0.007,outer))*smoothstep(-0.006,0.006,cut);
+                float lunar = 0.72+0.26*exp(-abs(outer)*36.)+
+                    0.09*sin(54.*moon.x+sin(68.*moon.y))*cos(41.*moon.y+sin(75.*moon.x));
+                float aura = exp(-abs(outer)*10.);
+                float path = exp(-abs(moon.x+wave*0.052)*5.5)*water*max(0.,0.76-horizon);
+                float glitter = smoothstep(0.24,0.78,wave)*path;
+                reflected += vec3(0.48,0.76,1.)*(aura*0.28+path*0.32);
+                reflected = mix(reflected,vec3(1.,0.93,0.72)*mix(1.,lunar,crescent),max(crescent,glitter));
+                bloom += vec3(0.83,0.89,1.)*(0.47*crescent+glitter+0.11*facet)*visibility*(1.-hand);
                 reflected = clamp(reflected,0.,1.);
                 color = mix(color, reflected, inside * visibility);
             }
@@ -541,7 +609,28 @@ void main() {
             color = mix(color,silver*(0.67+0.30*glint),band*fade);
             vec3 bevel_light = (0.38+0.52*room)*vec3(0.85,0.96,1.0)*(lip+inner*0.52);
             color += bevel_light*fade*clamp(effect_gain,0.4,1.15);
-            float fingers = hand;
+            // Floating gilded splinters ride outside the glass, so the
+            // reflection and its frozen fragments keep the same interior.
+            vec2 orbit = vec2(q.x,q.y*0.68);
+            float polar = atan(orbit.y,orbit.x);
+            float ph = mirror_time*0.28;
+            float shimmer = 0.54+0.46*cos(polar*6.-ph*2.);
+            float rim = exp(-abs(sdf)*14.)*smoothstep(-0.09,-0.024,sdf);
+            float strand = 0.028+0.058*(0.5+0.5*sin(polar*8.+ph));
+            float silk = stroke(sdf-strand,width*0.64)*shimmer;
+            silk += stroke(sdf-0.024,width*0.55)*(0.21+0.66*pow(shimmer,4.));
+            float stepA = TAU/32.;
+            float pointA = mod(polar-ph*0.21+stepA*0.5,stepA)-stepA*0.5;
+            float dust = abs(pointA)*0.78+abs(sdf-strand-0.036)*0.53;
+            float charm = stroke(dust-0.013,width*0.68);
+            float star = exp(-abs(pointA)*270.-abs(sdf-strand-0.036)*39.)
+                       + exp(-abs(pointA)*46.-abs(sdf-strand-0.036)*270.);
+            vec3 gold = vec3(1.,0.80,0.49);
+            vec3 edge_light = (gold*(silk+0.58*charm+star*0.84)
+                               +vec3(0.11,0.42,0.65)*rim*0.42)*fade*(1.-smoothstep(0.145,0.21,sdf));
+            color += edge_light * smoothstep(-0.015,0.018,sdf);
+            bloom += edge_light*0.45*(1.-hand);
+            float fingers = has_hands == 1 ? silhouette.r : 0.;
             color = mix(color, outside, fingers);
             bloom += bevel_light*fade*0.08*(1.-fingers);
         }

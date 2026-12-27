@@ -158,3 +158,53 @@ def both_arms_dropped_out(frame) -> bool:
         and a.wrist[1] >= frame.height
         for a in frame.arms
     )
+
+
+def mirror_arms_resting(frame):
+    """Test downward upper-arm direction before considering hand separation.
+
+    With a tight seated crop the elbows are often just outside the image.
+    Require current shoulders and two coherent low elbow estimates in that
+    case. An empty/held pose, a lifted wrist or a lateral arm vetoes closing.
+    """
+    if not frame.valid:
+        return False
+    s = max(1.0, min(frame.scale, distance(*(a.shoulder for a in frame.arms))))
+    for a in frame.arms:
+        sx, sy = a.shoulder
+        ex, ey = a.elbow
+        dx, dy = abs(ex - sx) / s, (ey - sy) / s
+        if dy < 0.32 or dx > dy * 0.98 or dy > 1.55:
+            return False
+        seen = a.elbow_visible and (a.upper_valid or a.tracked or a.hand_valid)
+        cropped = (
+            a.shoulder_confidence >= 0.65
+            and a.elbow_confidence >= 0.045
+            and ey > frame.height - 0.26 * s
+            and dy > 0.43
+        )
+        if not (seen or cropped):
+            return False
+        if a.hand_valid or a.wrist_confidence >= 0.40:
+            wx, wy = a.wrist if a.hand_valid else a.pose_wrist or a.wrist
+            if wy < sy + 0.44 * s or wy < ey - 0.22 * s:
+                return False
+            if abs(wx - sx) > 0.84 * s and abs(wx - ex) > 0.45 * s:
+                return False
+            if a.hand_valid and wy < frame.chest[1] + 0.54 * s:
+                return False
+        elif not cropped and ey < frame.chest[1] + 0.28 * s:
+            return False
+    return True
+
+
+def mirror_endpoint(arm, scale):
+    """Continue an outward-moving upper arm past the frame instead of a stale wrist offset."""
+    if arm.hand_valid or not arm.upper_valid or arm.wrist_confidence >= 0.40:
+        return arm.wrist
+    dx, dy = (e - s for e, s in zip(arm.elbow, arm.shoulder))
+    length = math.hypot(dx, dy)
+    if length < 0.32 * scale:
+        return arm.wrist
+    extra = min(0.90, 0.68 * scale / length)
+    return (arm.elbow[0] + dx * extra, arm.elbow[1] + dy * extra)
