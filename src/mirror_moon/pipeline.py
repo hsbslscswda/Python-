@@ -29,6 +29,7 @@ class ScenePacket:
     inference_ms: float
     completed: float
     source_label: str
+    visual_hands: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -204,6 +205,7 @@ class Pipeline:
                     (completed - started) * 1000.0,
                     completed,
                     "实时摄像头" if isinstance(self.source, int) else "视频回放",
+                    tracker.extractor.visual_hands,
                 )
                 if self.recorder:
                     self.recorder.tracking(

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QWidget
 
 from .geometry import OneEuro
 from .mirror_texture import MIRROR_ASPECT, MIRROR_OUTLINE, mirror_cells, mirror_texture
+from .occlusion import hand_matte
 from .resources import root
 
 
@@ -37,6 +38,21 @@ def shard_mesh(event, size):
                 sample = q * 0.5 + 0.5
                 out.append((*world, *sample, *velocity))
     return np.asarray(out, dtype="f4")
+
+
+def glass_mesh(mesh):
+    """Add a shared pivot, depth and outer-edge coordinate per triangle fan for GL."""
+    triangles = mesh.reshape(-1, 3, 6)
+    pivots = triangles[:, 0, :2]
+    # Centroid UVs are invariant to display mirroring, rotation and viewport size.
+    uv = triangles[:, 0, 2:4]
+    depth = np.mod(uv @ np.array([31.71, 17.13]), 1.0)
+    out = np.empty((*triangles.shape[:2], 10), dtype="f4")
+    out[:, :, :6] = triangles
+    out[:, :, 6:8] = pivots[:, None, :]
+    out[:, :, 8] = depth[:, None]
+    out[:, :, 9] = (1, 0, 0)
+    return out[np.argsort(depth, kind="stable")].reshape(-1, 10)
 
 
 class RenderState:
@@ -198,7 +214,8 @@ class GLStage(QOpenGLWidget):
         super().__init__(parent)
         self.data = data
         self.ctx = None
-        self.camera_texture = self.frozen_texture = None
+        self.camera_texture = self.frozen_texture = self.hand_texture = None
+        self.has_hands = False
         self.shard_vbo = self.shard_vao = None
         self.frame_id = self.frozen_id = -1
         self.target = None
@@ -249,6 +266,8 @@ class GLStage(QOpenGLWidget):
             self.compose_program["scene_tex"].value = 2
             self.compose_program["bloom_tex"].value = 3
             self.program["camera_tex"].value = 0
+            self.program["hand_tex"].value = 4
+            self.hand_texture = self.ctx.texture((1, 1), 2, b"\x00\x00", alignment=1)
             self.shard_program["frozen_tex"].value = 1
             self.context().aboutToBeDestroyed.connect(self.shutdown)
             self.data.renderer_info = (
@@ -297,7 +316,19 @@ class GLStage(QOpenGLWidget):
                     self.camera_texture = self.ctx.texture(size, 3)
                     self.camera_texture.filter = (moderngl.LINEAR, moderngl.LINEAR)
                 self.camera_texture.write(rgb.tobytes(), alignment=1)
+                needs_matte = (spell.mode == "circle" and spell.visibility > 0.01) or bool(spell.objects)
+                matte = hand_matte(rgb, scene.visual_hands) if needs_matte else None
+                self.has_hands = matte is not None
+                if self.has_hands:
+                    dims = (matte.shape[1], matte.shape[0])
+                    if self.hand_texture.size != dims:
+                        self.hand_texture.release()
+                        self.hand_texture = self.ctx.texture(dims, 2)
+                        self.hand_texture.filter = (moderngl.LINEAR, moderngl.LINEAR)
+                        self.hand_texture.repeat_x = self.hand_texture.repeat_y = False
+                    self.hand_texture.write(matte.tobytes(), alignment=1)
                 self.frame_id = scene.frame.frame_id
+            self.hand_texture.use(4)
             self.camera_texture.use(0)
             raw_palm = f.arm(spell.caster).wrist if spell.caster else f.chest
             px_palm = (
@@ -317,6 +348,7 @@ class GLStage(QOpenGLWidget):
                 "intensity": spell.intensity,
                 "migration": spell.migration,
                 "mirror_angle": spell.mirror_angle,
+                "has_hands": int(self.has_hands),
                 "mode": {"circle": 0, "blade": 1, "mirror": 2, "water": 3, "fire": 4}[spell.mode],
                 "mirrored": int(d.mirrored),
                 "lightning": int(d.element == "lightning"),
@@ -433,9 +465,10 @@ class GLStage(QOpenGLWidget):
         size = (image.shape[1], image.shape[0])
         self.frozen_texture = self.ctx.texture(size, 3, image.tobytes(), alignment=1)
         mesh = shard_mesh(event, np.asarray(size))
-        self.shard_vbo = self.ctx.buffer(mesh.tobytes())
+        self.shard_vbo = self.ctx.buffer(glass_mesh(mesh).tobytes())
+        self.frozen_texture.repeat_x = self.frozen_texture.repeat_y = False
         self.shard_vao = self.ctx.vertex_array(
-            self.shard_program, [(self.shard_vbo, "2f 2f 2f", "in_point", "in_uv", "in_velocity")]
+            self.shard_program, [(self.shard_vbo, "2f 2f 2f 4f", "in_point", "in_uv", "in_velocity", "in_cell")]
         )
         self.frozen_id = event.event_id
 
@@ -451,6 +484,7 @@ class GLStage(QOpenGLWidget):
             "shard_vbo",
             "frozen_texture",
             "camera_texture",
+            "hand_texture",
             "vao",
             "vbo",
             "program",

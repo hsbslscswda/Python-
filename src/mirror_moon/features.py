@@ -64,6 +64,7 @@ class FeatureExtractor:
         self.last_scale = self.last_chest = self.reference_scale = self.reference_torso = None
         self.last_body = None
         self.last_yaw = 0.0
+        self.visual_hands = ()
         self.pose_anchor = None
         self.arm_offsets = {}
 
@@ -178,6 +179,10 @@ class FeatureExtractor:
             if distance(hand[5], hand[17]) < 3.0:
                 continue
             candidates.append(index)
+
+        # All plausible silhouettes may occlude light, including an unassigned hand.
+        # Keep them out of the gesture model and diagnostic recordings.
+        self.visual_hands = tuple(raw[i] for i in candidates)
 
         def label(index):
             category = hands.handedness[index][0]
