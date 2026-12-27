@@ -28,7 +28,7 @@ def test_distinct_fingers_and_soft_light_on_both_hands():
 
 def test_matte_bounds_and_invalid_frame():
     rgb = np.zeros((1080, 1920, 3), np.uint8)
-    assert hand_matte(rgb, [open_hand(20)]).shape == (405, 720, 2)
+    assert hand_matte(rgb, [open_hand(20)]).shape == (324, 576, 2)
     for invalid in ([], [(1, 1)] * 21, [(np.nan, 2)] * 21, [(1, 9e6)] * 21):
         assert hand_matte(rgb, [invalid]) is None
     assert hand_matte(rgb, ()) is None

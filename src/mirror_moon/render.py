@@ -9,7 +9,6 @@ from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPainterPath, QPen, 
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QWidget
 
-from .geometry import OneEuro
 from .mirror_texture import MIRROR_ASPECT, MIRROR_OUTLINE, mirror_cells, mirror_texture
 from .occlusion import hand_matte
 from .resources import root
@@ -85,9 +84,11 @@ class RenderState:
         self.data_ages.clear()
 
     def _reset_filters(self):
-        self.anchor_filters = [OneEuro(1.6, 0.008) for _ in range(4)]
-        self.pose_filters = [OneEuro(1.4, 0.006) for _ in range(5)]
-        self.aim_filters = [OneEuro(1.1, 0.004) for _ in range(2)]
+        self.disk = None
+        self.last_disk_t = None
+        self.palm = (0.0, 0.0)
+        self.direction = (0.0, 0.0, -1.0)
+        self.caster = None
         self.display_center = None
         self.display_radius = None
         self.display_angle = None
@@ -97,25 +98,50 @@ class RenderState:
         if self.scene and scene.spell.mode != self.scene.spell.mode:
             self.reset_effects()
             self._reset_filters()
-        x, y = scene.spell.center
-        radius = scene.spell.radius
-        angle = scene.spell.mirror_angle
-        t = scene.features.timestamp
-        fx = self.anchor_filters[0](x, t)
-        fy = self.anchor_filters[1](y, t)
-        fr = self.anchor_filters[2](radius, t)
-        # Mirror geometry is already damped in its state machine; avoid another slow filter.
-        view = (
-            scene.spell
-            if scene.spell.mode == "mirror"
-            else replace(scene.spell, center=(fx, fy), radius=fr, mirror_angle=angle)
-        )
+        view, f = scene.spell, scene.features
+        smoothed_features = f
+        # Filter once per observed frame. Repainting the same pose must not
+        # reset smoothing or change the disk normal when only the arm moves.
+        if view.mode == "circle" and view.visibility > 0.0:
+            dt = f.timestamp - self.last_disk_t if self.last_disk_t is not None else 1.0
+            self.last_disk_t = f.timestamp
+            measured = (*view.center, view.radius, f.body_yaw or 0.0)
+            if self.disk is None or dt > 0.35 or dt < 0:
+                self.previous_measurement = self.disk = measured
+            elif dt > 0 and f.valid:
 
-        f = scene.features
-        cx = self.pose_filters[0](f.chest[0], t)
-        cy = self.pose_filters[1](f.chest[1], t)
-        fyaw = self.pose_filters[2](f.body_yaw or 0.0, t)
-        smoothed_features = replace(f, chest=(cx, cy), body_yaw=fyaw)
+                def damp(prev, prior, sample, band):
+                    error = sample - prev
+                    if abs(error) <= band:
+                        return prev
+                    # Reject an isolated jump. Sustained movement catches up on the next frame.
+                    if abs(prior - prev) <= band and abs(error) > 3 * band:
+                        error = math.copysign(2 * band, error)
+                    rate = 4.0 + 22.0 * min(1.0, (abs(error) / band - 1.0) / 7.0)
+                    return prev + (error - math.copysign(band, error)) * (1.0 - math.exp(-rate * dt))
+
+                eps = max(1.8, 0.016 * self.disk[2])
+                self.disk = tuple(
+                    damp(old, prior, new, band)
+                    for old, prior, new, band in zip(
+                        self.disk, self.previous_measurement, measured, (eps, eps, eps * 1.35, 0.065)
+                    )
+                )
+                self.previous_measurement = measured
+            view = replace(view, center=self.disk[:2], radius=self.disk[2])
+            smoothed_features = replace(f, body_yaw=self.disk[3])
+            arm = f.arm(view.caster) if view.caster else None
+            if arm and (arm.hand_valid or (arm.tracked and self.caster is None)):
+                raw = arm.palm or arm.wrist
+                normal = arm.normal or (0.0, 0.0, -1.0)
+                k = 1.0 if self.caster != arm.side or dt > 0.35 else 1.0 - math.exp(-max(0.0, dt) * 36)
+                self.palm = tuple(a + (b - a) * k for a, b in zip(self.palm, raw))
+                self.direction = tuple(a + (b - a) * k for a, b in zip(self.direction, normal))
+                self.caster = arm.side
+            elif not arm or self.caster != arm.side:
+                self.palm, self.direction, self.caster = view.center, (0.0, 0.0, -1.0), None
+        else:
+            self.disk = self.caster = self.last_disk_t = None
         self.scene, self.image = (
             replace(scene, spell=view, features=smoothed_features),
             qimage(scene.frame.rgb),
@@ -316,7 +342,9 @@ class GLStage(QOpenGLWidget):
                     self.camera_texture = self.ctx.texture(size, 3)
                     self.camera_texture.filter = (moderngl.LINEAR, moderngl.LINEAR)
                 self.camera_texture.write(rgb.tobytes(), alignment=1)
-                needs_matte = (spell.mode == "circle" and spell.visibility > 0.01) or bool(spell.objects)
+                needs_matte = (spell.mode in ("circle", "mirror") and spell.visibility > 0.01) or bool(
+                    spell.objects
+                )
                 matte = hand_matte(rgb, scene.visual_hands) if needs_matte else None
                 self.has_hands = matte is not None
                 if self.has_hands:
@@ -330,18 +358,12 @@ class GLStage(QOpenGLWidget):
                 self.frame_id = scene.frame.frame_id
             self.hand_texture.use(4)
             self.camera_texture.use(0)
-            raw_palm = f.arm(spell.caster).wrist if spell.caster else f.chest
-            px_palm = (
-                d.pose_filters[3](raw_palm[0], f.timestamp),
-                d.pose_filters[4](raw_palm[1], f.timestamp),
-            )
             values = {
                 "viewport": (key[1], key[2]),
                 "source_size": (f.width, f.height),
                 "center": spell.center,
-                "palm": px_palm,
-                "chest": f.chest,
-                "shoulder": f.scale,
+                "palm": d.palm,
+                "cast_direction": d.direction,
                 "radius": spell.radius,
                 "time": started % 4096,
                 "visibility": spell.visibility,
@@ -359,15 +381,6 @@ class GLStage(QOpenGLWidget):
                 "mirror_time": f.timestamp % 4096,
                 "mirror_closing": int(spell.state == "CLOSING"),
             }
-            arm_dx = (px_palm[0] - f.chest[0]) / max(40.0, f.scale)
-            arm_dy = (px_palm[1] - f.chest[1]) / max(40.0, f.scale)
-            yaw_val = f.body_yaw or 0.0
-            nx_raw = math.sin(yaw_val) * 0.68 + max(-0.88, min(0.88, arm_dx * 0.48))
-            ny_raw = max(-0.55, min(0.55, arm_dy * 0.32 - 0.05))
-            nx = d.aim_filters[0](nx_raw, f.timestamp)
-            ny = d.aim_filters[1](ny_raw, f.timestamp)
-            nz = -math.sqrt(max(0.15, 1.0 - min(0.85, nx * nx + ny * ny)))
-            values["cast_direction"] = (nx, ny, nz)
             views = spell.objects[:12]
             values["object_count"] = len(views)
             for name, value in values.items():
@@ -468,7 +481,8 @@ class GLStage(QOpenGLWidget):
         self.shard_vbo = self.ctx.buffer(glass_mesh(mesh).tobytes())
         self.frozen_texture.repeat_x = self.frozen_texture.repeat_y = False
         self.shard_vao = self.ctx.vertex_array(
-            self.shard_program, [(self.shard_vbo, "2f 2f 2f 4f", "in_point", "in_uv", "in_velocity", "in_cell")]
+            self.shard_program,
+            [(self.shard_vbo, "2f 2f 2f 4f", "in_point", "in_uv", "in_velocity", "in_cell")],
         )
         self.frozen_id = event.event_id
 
@@ -556,7 +570,7 @@ class PainterStage(QWidget):
             source_transform(p, d, self.width(), self.height())
             p.drawImage(0, 0, d.image)
             view = d.interpolated_view(started)
-            color = QColor("#ad8344")
+            color = QColor("#b7e1fa")
             color.setAlphaF(min(1.0, view.visibility * d.gain))
             p.setPen(QPen(color, 3.5))
             p.setBrush(QColor(0, 0, 0, 0))
@@ -583,21 +597,15 @@ class PainterStage(QWidget):
                             view.center[0] + (r + 9) * math.cos(a), view.center[1] + (r + 9) * math.sin(a)
                         ),
                     )
-                if view.intensity:
-                    wrist = d.scene.features.arm(view.caster).wrist
-                    caster = d.scene.features.arm(view.caster)
-                    direction = (wrist[0] - caster.shoulder[0], wrist[1] - caster.shoulder[1])
-                    norm = max(1.0, math.hypot(*direction))
-                    end = (
-                        wrist[0] + direction[0] / norm * d.scene.features.scale * 3,
-                        wrist[1] + direction[1] / norm * d.scene.features.scale * 3,
-                    )
-                    beam = QColor("#8553da" if d.element == "lightning" else "#7ab8dc")
-                    beam.setAlphaF(0.6)
-                    p.setPen(QPen(beam, 8 + view.intensity * 14))
-                    p.drawLine(QPointF(*wrist), QPointF(*end))
-                    p.setPen(QPen(QColor("#e8f6ff"), 3 + view.intensity * 3))
-                    p.drawLine(QPointF(*wrist), QPointF(*end))
+                if view.intensity and view.caster:
+                    pos = QPointF(*d.palm)
+                    scale = radius * (0.36 + 0.38 * view.intensity)
+                    grad = QRadialGradient(pos, scale)
+                    grad.setColorAt(0.0, QColor(210, 241, 255, 134))
+                    grad.setColorAt(1.0, QColor(97, 189, 242, 0))
+                    p.setBrush(QBrush(grad))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.drawEllipse(pos, scale, scale)
             elif view.mode == "mirror" and view.visibility:
                 p.save()
                 p.translate(*view.center)
@@ -639,7 +647,7 @@ class PainterStage(QWidget):
                 p.setClipPath(outline)
                 p.drawImage(rect, qimage(self.mirror_patch))
                 p.restore()
-                p.setPen(QPen(QColor("#d7c7a4"), 2))
+                p.setPen(QPen(QColor("#bad3db"), 2))
                 p.drawPath(outline)
                 p.restore()
             for obj in view.objects:
@@ -703,7 +711,7 @@ def draw_object(p, obj, now):
     r = max(2.0, obj.radius)
     p.setPen(Qt.PenStyle.NoPen)
     if obj.kind in (1, 2):
-        if obj.kind == 2:
+        if obj.kind == 2 and math.hypot(*obj.velocity) > 120.0:
             vx, vy = obj.velocity
             spd = math.hypot(vx, vy)
             dx, dy = (vx / spd, vy / spd) if spd > 2.0 else (1.0, 0.0)

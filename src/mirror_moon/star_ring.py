@@ -262,7 +262,7 @@ class Circle:
             visibility = min(1.0, (t - self.entered) / self.cfg.summon_animation)
         center = f.chest
         if self.caster:
-            palm = f.arm(self.caster).wrist
+            palm = f.arm(self.caster).palm or f.arm(self.caster).wrist
             m = smoothstep(self.migration)
             center = tuple(a + (b - a) * m for a, b in zip(center, palm))
         hints = {

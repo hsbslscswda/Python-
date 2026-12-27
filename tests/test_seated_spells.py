@@ -51,22 +51,20 @@ def water_ball():
     return w
 
 
-def test_fire_requires_full_two_seconds_and_reopen_not_body():
+def test_fire_matches_short_water_summon_without_prior_open():
     fire = Fire()
-    fire.update(hand_frame(0))
-    for i in range(1, 39):
-        view, _ = fire.update(hand_frame(i * 0.05, Shape.FIST, None))
-        assert view.state == "LOCKED"
-    fire.update(hand_frame(2.2, Shape.FIST, None))
-    fire.update(hand_frame(2.3, Shape.OPEN, None))
-    view, events = fire.update(hand_frame(2.5, Shape.OPEN, None))
-    assert view.state == "BURNING" and len(view.objects) == 1
-    assert [e[0] for e in events] == ["ignite"]
-    _, events = fire.update(hand_frame(2.7, Shape.OPEN, None))
-    assert not events
+    for t in (0.0, 0.16):
+        v, _ = fire.update(hand_frame(t, Shape.FIST, None))
+        assert not v.objects
+    fire.update(hand_frame(0.24, Shape.OPEN, None))
+    v, events = fire.update(hand_frame(0.42, Shape.OPEN, None))
+    assert v.state == "BURNING" and [e[0] for e in events] == ["ignite"]
+    assert v.objects[0].radius > 60
+    assert v.objects[0].center[1] < 300 - 85
+    assert not fire.update(hand_frame(0.53, Shape.OPEN, None))[1]
 
 
-def test_unobserved_time_gap_cannot_count_as_two_seconds_of_fist():
+def test_unobserved_time_gap_cannot_arm_fire():
     fire = Fire()
     fire.update(hand_frame(0))
     fire.update(hand_frame(0.2, Shape.FIST, None))
@@ -249,7 +247,7 @@ def test_water_opposed_palms_resize_without_accidental_launch():
     assert w.enabled and w.radius > 0.10
 
 
-def test_water_occluded_support_can_finish_observed_grip_with_current_pose():
+def test_water_pose_fallback_never_launches():
     w = water_ball()
     f = hand_frame(0.6, valid=True, normal=(0, 0, -1))
     w.update(f)
@@ -257,7 +255,7 @@ def test_water_occluded_support_can_finish_observed_grip_with_current_pose():
         a = replace(f.arms[0], wrist=(500, 300), palm=(500, 300), upper_valid=True)
         b = replace(f.arms[1], wrist=(490, 300), palm=None, hand_valid=False, upper_valid=True)
         view, events = w.update(replace(f, timestamp=t, arms=(a, b)))
-    assert any(e[0] == "water_launch" for e in events) or w.shots
+    assert not events and not w.shots and w.has_orb
 
 
 def test_mirror_offscreen_pose_and_total_loss_keep_last_mirror_no_shatter():
@@ -357,17 +355,17 @@ def test_water_lowered_support_does_not_resize_or_end_session():
     assert w.enabled and not w.shots
 
 
-def test_water_wrist_tap_with_perpendicular_normal_launches():
+def test_water_wrist_tap_with_perpendicular_normal_keeps_ball():
     w = water_ball()
     for i, x in enumerate((650, 500, 495, 495, 495)):
         f = hand_frame(0.6 + i * 0.06, valid=True)
         a = replace(f.arms[0], wrist=(480, 300), palm=(480, 300), normal=(0, 0, -1), upper_valid=True)
         b = replace(f.arms[1], wrist=(x, 300), palm=(x, 300), normal=(-1, 0, 0), upper_valid=True)
         _, events = w.update(replace(f, arms=(a, b)))
-    assert w.shots
+    assert not w.shots and w.has_orb
 
 
-def test_fire_short_dropout_preserves_two_second_fist_unlock():
+def test_fire_short_dropout_preserves_armed_hand():
     fire = Fire()
     fire.update(hand_frame(0))
     for i in range(1, 28):
@@ -468,23 +466,21 @@ def test_water_slow_opposed_palms_do_not_launch_instead_of_resizing():
 
 
 @pytest.mark.parametrize("unknown", [None, Shape.UNKNOWN])
-def test_fire_unlock_pauses_uncertain_samples_without_counting_recovery_gap(unknown):
+def test_fire_unobserved_samples_do_not_complete_summon(unknown):
     fire = Fire()
-    fire.update(hand_frame(0))
-    for i in range(1, 11):
-        fire.update(hand_frame(i * 0.1, Shape.FIST, None))
-    fire.update(hand_frame(1.1, unknown, None))
-    fire.update(hand_frame(1.2, unknown, None))
-    for i in range(11):
-        _, events = fire.update(hand_frame(1.25 + i * 0.1, Shape.FIST, None))
-        assert not fire.hands["left"].unlocked and not events
-    _, events = fire.update(hand_frame(2.35, Shape.FIST, None))
-    assert fire.hands["left"].unlocked and [e[0] for e in events] == ["fire_unlock"]
-    _, events = fire.update(hand_frame(2.45, Shape.FIST, None))
-    assert not events
+    fire.update(hand_frame(0.0, Shape.FIST, None))
+    fire.update(hand_frame(0.12, unknown, None))
+    fire.update(hand_frame(0.2, Shape.FIST, None))
+    for t in (0.30, 0.5):
+        view, events = fire.update(hand_frame(t, Shape.OPEN, None))
+        assert not events and not view.objects
+    fire.update(hand_frame(0.6, Shape.FIST, None))
+    fire.update(hand_frame(0.8, Shape.FIST, None))
+    for t in (3.2, 3.5):
+        assert not fire.update(hand_frame(t, Shape.OPEN, None))[0].objects
 
 
-def test_water_levitates_above_palm_and_launches_from_direct_wrist_tap_or_fist_compress():
+def test_water_levitates_and_ignores_direct_wrist_tap():
     w = water_ball()
     f0 = hand_frame(0.6, Shape.OPEN, None, valid=True, normal=(0, 0, -1))
     view, _ = w.update(f0)
@@ -497,7 +493,7 @@ def test_water_levitates_above_palm_and_launches_from_direct_wrist_tap_or_fist_c
         a = replace(f.arms[0], wrist=(480, 300), palm=(480, 300), normal=(0, -0.8, -0.6), upper_valid=True)
         b = replace(f.arms[1], wrist=(492, 305), palm=(492, 305), normal=(0, 0.8, -0.6), upper_valid=True)
         _, events = w.update(replace(f, arms=(a, b)))
-    assert w.shots and len(w.shots) == 1
+    assert not w.shots and w.has_orb
 
 
 def test_fire_levitates_above_palm_and_tolerates_partial_fist_jitter():
@@ -505,7 +501,7 @@ def test_fire_levitates_above_palm_and_tolerates_partial_fist_jitter():
     fire.update(hand_frame(0))
     for i in range(1, 20):
         fire.update(hand_frame(i * 0.05, Shape.FIST, None))
-    # Inject a partial-fist jitter frame (openness = 0.28) during 2s unlock
+    # Inject a partial-fist jitter frame (openness = 0.28) after short fist confirmation
     jitter_f = hand_frame(1.0, Shape.FIST, None)
     jitter_f = replace(jitter_f, arms=(replace(jitter_f.arms[0], openness=0.28), jitter_f.arms[1]))
     fire.update(jitter_f)

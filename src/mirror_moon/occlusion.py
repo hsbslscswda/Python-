@@ -9,7 +9,7 @@ import numpy as np
 def hand_matte(rgb, hands):
     """Keep separate finger silhouettes. No history or predicted wrists on a missing frame."""
     h, w = rgb.shape[:2]
-    scale = min(1.0, 720 / max(w, h))
+    scale = min(1.0, 576 / max(w, h))
     height, width = round(h * scale), round(w * scale)
     if not hands or min(height, width) < 4:
         return None
@@ -44,10 +44,10 @@ def hand_matte(rgb, hands):
     # Align the uncertain boundary with camera edges, without assuming a skin colour.
     region = np.s_[max(0, y - 8) : y + bh + 8, max(0, x - 8) : x + bw + 8]
     soft = cv2.GaussianBlur(matte[region], (5, 5), 1.05)
-    if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
+    if bw * bh < 85000 and hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
         reduced = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_LINEAR)
         guide = cv2.cvtColor(reduced[region], cv2.COLOR_RGB2GRAY)
-        soft = cv2.ximgproc.guidedFilter(guide, soft, 4, 60.0)
+        soft = cv2.ximgproc.guidedFilter(guide, soft, 2, 60.0)
     matte[region] = soft
     # Wider diffuse light footprint than the silhouette. A sharp light mask
     # would draw an artificial seam across the wrist at landmark zero.

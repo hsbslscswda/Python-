@@ -175,7 +175,13 @@ class FiligreePanel(QFrame):
 
 
 def _pose(mode, phase, sub_t):
-    mode = "mirror" if mode == "water" else "circle" if mode == "fire" else mode
+    if mode in ("water", "fire"):
+        # Demonstrate the actual summon, two-hand span and solo confirmation.
+        if mode == "water" and phase == 1:
+            gap = 38.0 + 41.0 * sub_t
+            return (70.0, 142.0), (130.0 - gap, 104.0), (192.0, 142.0), (130.0 + gap, 104.0), False, False
+        closed = (phase == 0 and sub_t < 0.45) or (phase == 2 and sub_t > 0.44)
+        return (75.0, 131.0), (74.0, 169.0), (194.0, 131.0), (174.0, 110.0), False, closed
     wave = 0.5 - 0.5 * math.cos(sub_t * math.tau)
     if mode == "circle":
         if phase == 0:
@@ -295,13 +301,13 @@ class PoseGuide(QWidget):
             "mirror": ("Ⅰ · 胸前合手凝镜", "Ⅱ · 展臂旋天控镜", "Ⅲ · 折镜万象与崩碎"),
         }
         titles.update(
-            water=("握拳后摊开召唤", "双手夹住并拉大", "搭腕发射，拍掌结束"),
-            fire=("张开后握拳2秒", "张开掌心点火", "翻掌或握拳熄灭"),
+            water=("握拳后摊开召唤", "双手夹住并拉大", "单手握紧发射，拍掌结束"),
+            fire=("任意一手握拳", "张开掌心点火", "翻掌或握拳熄灭"),
         )
         subtitles = {
             "circle": (
                 "任意一手握拳置于胸前片刻，展开冰魄奥术法阵",
-                "另一手张开前伸释放极寒冰雾与破空冰枪；握拳暂停输出",
+                "另一手张开前伸释放掌心冰雾与风雪；握拳暂停输出",
                 "副手搭在施法腕/前臂上，或将副手同样张开抬起（双掌无遮挡共鸣），触发过载",
             ),
             "blade": (
@@ -318,17 +324,17 @@ class PoseGuide(QWidget):
         subtitles.update(
             water=(
                 "任意角度握拳再摊开，水球悬浮掌上；无需身体入画",
-                "双掌夹住水球，拉开可变大。移动时有惯性",
-                "搭腕/握拳发射；冷却后重新握拳再摊开召唤，拍掌或双臂向下出画收起",
+                "双掌摊开，水球移到正中，拉开变大，移走一手切回单手",
+                "单手握紧 0.45 秒发射，提前松开取消。拍掌或双臂下垂出画收起",
             ),
             fire=(
-                "先张开，再握拳满2秒解锁该手",
-                "再次张开点火，左右手可各有一团火焰",
-                "握拳时火焰收缩熄灭；翻掌朝下熄灭，张开可重燃",
+                "和水球一样，先握拳，再摊开点火",
+                "握拳后 2.2 秒内摊开，左右手可各有一团火焰",
+                "握拳时火焰收缩熄灭；翻掌朝下熄灭，重新握拳摊开可重燃",
             ),
         )
         tips = {
-            "circle": "✦ 只要施法手不放下，移动身体不会中断冰魔法\n✦ 金青奥术法阵正对躯干，释放翻涌冰雾与破空冰棱\n✦ 放下施法手即可收阵归隐",
+            "circle": "✦ 只要施法手不放下，移动身体不会中断冰魔法\n✦ 冰阵跟随躯干，冷雾从掌心涌出\n✦ 放下施法手即可收阵归隐",
             "blade": "✦ 挥刀动作连贯即可\n✦ 切换法术时请先自然垂手半秒",
             "mirror": "✦ 双臂一上一下大角度旋转也不会中断\n✦ 自由缩放不关镜；合拢停住 0.3 秒平静收镜",
         }
@@ -403,11 +409,16 @@ class PoseGuide(QWidget):
         elif self.mode == "water":
             p.setBrush(QColor(25, 130, 200, 145))
             p.setPen(QPen(QColor("#80d4ec"), 2))
-            p.drawEllipse(QPointF(r_wr[0], r_wr[1] - 28), 22 + wave * 8, 23)
+            if phase == 1:
+                rad = (r_wr[0] - l_wr[0]) * 0.32
+                p.drawEllipse(QPointF(130.0, 104.0), rad, rad)
+            elif not r_fist or phase == 2:
+                p.drawEllipse(QPointF(r_wr[0], r_wr[1] - 40), 20, 20)
         elif self.mode == "fire":
             p.setBrush(QColor(255, 105, 20, 200))
             p.setPen(Qt.PenStyle.NoPen)
-            p.drawEllipse(QPointF(r_wr[0], r_wr[1] - 28), 12, 25 + wave * 10)
+            if not r_fist:
+                p.drawEllipse(QPointF(r_wr[0], r_wr[1] - 46), 18, 28 + wave * 8)
         elif self.mode == "mirror":
             mw = math.hypot(r_wr[0] - l_wr[0], r_wr[1] - l_wr[1])
             if mw > 24:

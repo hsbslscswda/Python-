@@ -29,13 +29,14 @@ def scaling(valid=True, unequal_depth=False):
     return w
 
 
-def test_other_cannot_renew_the_022_second_resize_grace():
+def test_visible_hand_with_ambiguous_shape_keeps_established_midpoint():
     w = scaling()
     strict_until = w.scaling_grace_until
     for i in range(15):
         w.update(bracket(1.4 + i * 0.04, Shape.OTHER))
-    assert w.scaling_grace_until == strict_until
-    assert not w.scaling and w.pinch_span is None
+    assert w.scaling_grace_until > strict_until
+    assert w.scaling and w.pinch_span is not None
+    assert not w.shots
 
 
 def test_short_support_dropout_holds_measured_midpoint_not_owner():
